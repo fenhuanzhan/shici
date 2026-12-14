@@ -1,0 +1,35 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# Build & packaging outputs
+build/
+dist/
+dist_*/
+*.egg-info/
+
+# Local databases & test runtime artifacts
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+!assets/dict/eng-zho.db
+tests/appdata_*/
+tests/exe_appdata*/
+tests/exe_final_appdata/
+tests/artifacts/
+
+# OS, IDE & environment secrets
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+.env
+.env.*
