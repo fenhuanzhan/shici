@@ -27,6 +27,16 @@
 - **轻量粒子**：页面背景中有低透明度暖色纸屑缓慢漂浮，部分带十字星芒；收藏成功时在翻译卡附近迸发一小簇粒子。
 - **流畅转场与减少动效**：页面切换采用快照式方向滑入淡入，侧栏选中块平滑滑动，对话框有淡入和轻微上浮；设置中提供“减少界面动效”开关，同时遵循 Windows 的“显示动画”系统设置。
 
+## 下载安装
+
+前往 [GitHub Releases](https://github.com/fenhuanzhan/shici/releases/latest) 下载 Windows 64 位预编译版本：
+
+- **`Shici-v1.5.0-windows-x64-setup.exe`（推荐）**：图形安装向导，默认安装到当前用户目录，支持创建桌面快捷方式与控制面板卸载，卸载时保留 `%APPDATA%\Shici` 中的生词本数据。
+- **`Shici-v1.5.0-windows-x64-portable.zip`（免安装便携版）**：解压后**保持目录完整**（不要只拷贝单个 exe），双击目录内的 `拾词.exe` 即可运行。
+- **`SHA256SUMS.txt`**：各安装包的 SHA-256 校验值，用于核对文件完整性。
+
+首次运行若出现 Windows SmartScreen 提示，选择「更多信息 → 仍要运行」。
+
 ## 直接运行
 
 可以从源码直接运行，或自行打包为 Windows 可执行目录：
@@ -172,4 +182,4 @@ python tests\test_auto_select_live.py
 
 ## 版本
 
-`1.4.0`
+`1.5.0`

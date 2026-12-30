@@ -9,7 +9,7 @@ from pathlib import Path
 APP_NAME = "拾词"
 APP_NAME_EN = "Shici"
 APP_ID = "com.shici.reader"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 
 def app_data_dir() -> Path:
