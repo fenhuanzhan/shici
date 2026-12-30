@@ -19,15 +19,33 @@ from ui import theme
 from ui.animation import Motion, fade_in_widget
 from ui.icons import icon_pixmap
 from ui.particles import burst, dissolve_widget
+from ui.popup_format import has_pos, parse_word_senses, render_senses_html
 from ui.widgets import (
     Card,
     FadeStackedWidget,
+    Hairline,
     PageHeader,
     Sparkline,
     apply_text_density,
     icon_button,
     make_button,
 )
+
+
+def _preview_items(entries: list[dict[str, Any]], limit: int = 4, max_chars: int = 18) -> str:
+    """Format short due-entry previews without cutting awkwardly mid-word."""
+    parts: list[str] = []
+    for entry in entries[:limit]:
+        raw = " ".join(str(entry.get("text") or "").split())
+        if not raw:
+            continue
+        if len(raw) <= max_chars:
+            parts.append(raw)
+        else:
+            cut = raw.rfind(" ", 0, max_chars)
+            snippet = raw[:cut].rstrip(" ,;:") if cut >= 3 else raw[: max_chars - 1].rstrip()
+            parts.append(snippet + "…")
+    return "、".join(parts)
 
 
 class ReviewPage(QWidget):
@@ -61,7 +79,7 @@ class ReviewPage(QWidget):
         body = QHBoxLayout()
         body.setSpacing(16)
         session_card = Card(padding=0, spacing=0)
-        self.stack = FadeStackedWidget(backdrop=theme.SURFACE, radius=15.0)
+        self.stack = FadeStackedWidget(backdrop=theme.SURFACE, radius=float(theme.RADIUS_L))
 
         # idle (mode chooser)
         idle = QWidget()
@@ -70,7 +88,7 @@ class ReviewPage(QWidget):
         idle_layout.setSpacing(7)
         idle_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.idle_icon = QLabel()
-        self.idle_icon.setPixmap(icon_pixmap("layers", theme.ACCENT, 46, 1.4))
+        self.idle_icon.setPixmap(icon_pixmap("layers", theme.MOSS, 44, 1.4))
         self.idle_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         idle_layout.addWidget(self.idle_icon)
         self.idle_title = QLabel("准备好开始了吗")
@@ -97,7 +115,7 @@ class ReviewPage(QWidget):
         self.ui_review_button.clicked.connect(self.start)
         mode_row.addWidget(self.ui_review_button)
 
-        self.rain_review_button = make_button("落词悬浮复习", "accent", icon_name="layers")
+        self.rain_review_button = make_button("落词悬浮复习", "ghost", icon_name="layers")
         self.rain_review_button.setToolTip("在桌面上飘落词块，阅读间隙随时点击查看释义")
         self.rain_review_button.clicked.connect(self.rain_requested)
         self.start_button = self.rain_review_button
@@ -151,7 +169,9 @@ class ReviewPage(QWidget):
         self.context_label.setObjectName("PopupContext")
         self.context_label.setWordWrap(True)
         active_layout.addWidget(self.context_label)
-        active_layout.addStretch(1)
+        active_layout.addSpacing(theme.SPACE_L)
+        active_layout.addWidget(Hairline())
+        active_layout.addSpacing(theme.SPACE_M)
 
         self.question_box = QWidget()
         question_layout = QVBoxLayout(self.question_box)
@@ -160,7 +180,7 @@ class ReviewPage(QWidget):
         hint = QLabel("先别急着翻面，在脑海里过一遍它的意思。")
         hint.setObjectName("ReviewHint")
         question_layout.addWidget(hint)
-        reveal = make_button("显示释义  Space", "soft", icon_name="eye")
+        reveal = make_button("显示释义  Space", "primary", icon_name="eye")
         reveal.clicked.connect(self.reveal)
         question_layout.addWidget(reveal, 0, Qt.AlignmentFlag.AlignLeft)
         active_layout.addWidget(self.question_box)
@@ -191,6 +211,7 @@ class ReviewPage(QWidget):
         answer_layout.addLayout(rating_row)
         self.answer_box.setVisible(False)
         active_layout.addWidget(self.answer_box)
+        active_layout.addStretch(1)
         self.stack.addWidget(self.active_page)
 
         # done
@@ -248,7 +269,7 @@ class ReviewPage(QWidget):
             row.addWidget(name)
             row.addStretch(1)
             value = QLabel("0")
-            value.setObjectName("PopupTranslation")
+            value.setObjectName("StatInlineValue")
             row.addWidget(value)
             overview_card.body.addLayout(row)
             self.overview_values[key] = value
@@ -262,18 +283,14 @@ class ReviewPage(QWidget):
         rhythm_card.body.addWidget(self.sparkline)
         side.addWidget(rhythm_card, 1)
 
-        tip_card = QFrame()
-        tip_card.setObjectName("AccentCard")
-        tip_layout = QVBoxLayout(tip_card)
-        tip_layout.setContentsMargins(18, 14, 18, 16)
-        tip_layout.setSpacing(4)
-        tip_title = QLabel("两种温故方式")
-        tip_title.setObjectName("AccentTitle")
-        tip_layout.addWidget(tip_title)
-        tip_text = QLabel("界面复习适合静心连贯记忆；落词悬浮会按遗忘曲线在屏幕边角自动轻轻落下（每次 1–3 个），也可在此手动触发。")
-        tip_text.setObjectName("AccentText")
+        tip_card = Card(padding=16, spacing=6)
+        tip_title = QLabel("快捷键与落词")
+        tip_title.setObjectName("SectionTitle")
+        tip_card.body.addWidget(tip_title)
+        tip_text = QLabel("Space 翻面 · 1 忘了 / 2 模糊 / 3 认识 · Esc 退出；桌面落词可按间隔轻轻浮现。")
+        tip_text.setObjectName("Muted")
         tip_text.setWordWrap(True)
-        tip_layout.addWidget(tip_text)
+        tip_card.body.addWidget(tip_text)
         side.addWidget(tip_card)
         body.addLayout(side, 3)
         root.addLayout(body, 1)
@@ -314,9 +331,13 @@ class ReviewPage(QWidget):
         self._session_total = 0
         self.stack.setCurrentIndex(0)
         if due_count > 0 and due:
+            batch = max(1, min(50, self.db.get_int("review_batch_size", 5)))
             self.idle_title.setText(f"{due_count} 个词，正等你重逢")
-            self.idle_text.setText("在页面内专注翻卡，或让词块落到桌面上随手点开。")
-            preview = "、".join(str(e.get("text", ""))[:14] for e in due[:4])
+            if due_count > batch:
+                self.idle_text.setText(f"每组 {batch} 个（共 {due_count} 个待温故），可页内翻卡或桌面落词。")
+            else:
+                self.idle_text.setText("在页面内专注翻卡，或让词块落到桌面上随手点开。")
+            preview = _preview_items(due, limit=4, max_chars=18)
             if due_count > 4:
                 preview += "…"
             self.idle_preview.setText(preview)
@@ -354,10 +375,11 @@ class ReviewPage(QWidget):
         entry = self._queue[self._index]
         self.counter_label.setText(f"{self._index + 1} / {self._session_total}")
         self.progress.setRange(0, self._session_total)
-        self.progress.setValue(self._index)
+        self.progress.setValue(min(self._session_total, self._index + 1))
         word_text = str(entry.get("text", ""))
+        kind_text = str(entry.get("kind") or "")
         self.word_label.setText(word_text)
-        apply_text_density(self.word_label, word_text, str(entry.get("kind") or ""))
+        apply_text_density(self.word_label, word_text, kind_text)
         phonetic = str(entry.get("phonetic") or "").strip("/ ")
         self.phonetic_label.setText(f"/{phonetic}/" if phonetic else "")
         self.phonetic_label.setVisible(bool(phonetic))
@@ -366,7 +388,18 @@ class ReviewPage(QWidget):
             context = context[:299] + "…"
         self.context_label.setText(context)
         self.context_label.setVisible(bool(context))
-        self.translation_label.setText(str(entry.get("translation", "")))
+        tr_text = str(entry.get("translation", ""))
+        senses_html: str | None = None
+        if kind_text in {"word", "phrase"}:
+            senses = parse_word_senses(tr_text)
+            if has_pos(senses):
+                senses_html = render_senses_html(senses, theme.MUTED, theme.INK)
+        if senses_html:
+            self.translation_label.setTextFormat(Qt.TextFormat.RichText)
+            self.translation_label.setText(senses_html)
+        else:
+            self.translation_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.translation_label.setText(tr_text)
         bits = []
         if entry.get("latest_source_app"):
             bits.append(str(entry["latest_source_app"]))

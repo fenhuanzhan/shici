@@ -39,19 +39,19 @@ class AmbientParticles(QWidget):
         self._particles.clear()
         width = max(1, self.width())
         height = max(1, self.height())
-        palette = (theme.ACCENT, theme.MOSS, "#B48A5A")
+        palette = (theme.LINE, theme.MOSS, "#C6B89E")
         for _ in range(self._count):
             self._particles.append(
                 {
                     "x": random.uniform(0, width),
                     "y": random.uniform(0, height),
-                    "r": random.uniform(0.7, 1.8),
-                    "speed": random.uniform(0.06, 0.18),
+                    "r": random.uniform(0.6, 1.15),
+                    "speed": random.uniform(0.05, 0.14),
                     "phase": random.uniform(0, math.tau),
-                    "twinkle": random.uniform(0.012, 0.028),
-                    "alpha": random.uniform(0.16, 0.38),
+                    "twinkle": random.uniform(0.010, 0.022),
+                    "alpha": random.uniform(0.04, 0.09),
                     "color": random.choice(palette),
-                    "sparkle": random.random() < 0.16,
+                    "sparkle": False,
                 }
             )
         self._seeded_size = (width, height)
@@ -144,23 +144,6 @@ class AmbientParticles(QWidget):
             painter.setBrush(color)
             radius = particle["r"]
             painter.drawEllipse(QPointF(particle["x"], particle["y"]), radius, radius)
-            halo = QColor(color)
-            halo.setAlpha(max(0, alpha // 6))
-            painter.setBrush(halo)
-            painter.drawEllipse(
-                QPointF(particle["x"], particle["y"]),
-                radius * 3.2,
-                radius * 3.2,
-            )
-            if particle["sparkle"]:
-                pen = QPen(color)
-                pen.setWidthF(0.8)
-                painter.setPen(pen)
-                arm = radius * 2.8
-                x, y = particle["x"], particle["y"]
-                painter.drawLine(QPointF(x - arm, y), QPointF(x + arm, y))
-                painter.drawLine(QPointF(x, y - arm), QPointF(x, y + arm))
-                painter.setPen(Qt.PenStyle.NoPen)
 
 
 class ParticleBurst(QWidget):

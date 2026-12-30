@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from core.database import polish_provider_is_explicit
 from core.offline_dict import OfflineDictionary
 from core.textutil import classify_text, detect_language, target_for
 
@@ -291,6 +292,83 @@ class Translator:
     def test(self, sample: str = "Reading changes the way we see the world.") -> TranslationResult:
         return self.translate(sample)
 
+    def test_translation(
+        self,
+        *,
+        base_url: str,
+        api_key: str = "",
+        model: str = "",
+        api_format: str = "openai",
+        is_local: bool = False,
+        sample: str = "Reading changes the way we see the world.",
+    ) -> TranslationResult:
+        """Test an explicitly supplied LLM endpoint without reading provider settings or cache."""
+        text = (sample or "").strip()
+        if not text:
+            raise TranslationError("没有可翻译的文字")
+        source_lang = detect_language(text)
+        target = self.db.get_setting("target_lang", "zh-CN") or "zh-CN"
+        target_lang = target_for(source_lang, target)
+        try:
+            result = self._llm_translate(
+                text,
+                source_lang,
+                target_lang,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                api_format=api_format,
+                is_local=is_local,
+            )
+        except TranslationError:
+            raise
+        except requests.Timeout as exc:
+            raise TranslationError("翻译服务响应超时，请稍后重试", detail=str(exc)) from exc
+        except requests.RequestException as exc:
+            raise TranslationError("网络连接失败，请检查服务地址或网络后重试", detail=str(exc)) from exc
+        except Exception as exc:  # defensive: provider parsers should never crash the UI
+            raise TranslationError("翻译服务暂时不可用，请稍后重试", detail=repr(exc)) from exc
+        if not result.translation.strip():
+            raise TranslationError("翻译服务没有返回内容，请换一种服务试试")
+        return result
+
+    def test_polish(
+        self,
+        *,
+        base_url: str,
+        api_key: str = "",
+        model: str = "",
+        api_format: str = "openai",
+        is_local: bool = False,
+        style: str | None = None,
+        sample: str = "Hence, this draft shows our method works cleanly.",
+    ) -> PolishResult:
+        """Test polish on an explicitly supplied LLM endpoint, bypassing the polish cache."""
+        text = (sample or "").strip()
+        if not text:
+            raise TranslationError("没有可润色的文字")
+        style_key = self._normalize_polish_style(style)
+        return self._polish_with_config(
+            text,
+            style_key,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            is_local=is_local,
+            api_format=api_format,
+            protect_markup=self.db.get_bool("polish_protect_markup", True),
+            custom_prompt=self.db.get_setting("polish_custom_prompt", "").strip(),
+            cache_key=None,
+            on_chunk=None,
+            cancel_event=None,
+        )
+
+    def _normalize_polish_style(self, style: str | None) -> str:
+        style_key = style if style in POLISH_STYLES else self.db.get_setting("polish_style", "fluent")
+        if style_key not in POLISH_STYLES:
+            style_key = "fluent"
+        return style_key
+
     def list_local_models(self, base_url: str | None = None, api_key: str | None = None) -> list[str]:
         """Query an OpenAI-compatible ``/models`` endpoint and return available model IDs."""
         url = (base_url if base_url is not None else self.db.get_setting("local_base_url", "http://127.0.0.1:8081/v1")).strip()
@@ -319,39 +397,118 @@ class Translator:
                     models.append(str(item.get("model") or item.get("name")))
         return models
 
+    @staticmethod
+    def _cloud_llm_ready(base_url: str, api_key: str, model: str) -> bool:
+        """Whether the cloud endpoint has enough configuration to be preferred."""
+        return bool(base_url and model and (api_key or is_local_endpoint(base_url)))
+
+    def _polish_provider_source(self) -> str:
+        """Return auto/local/cloud, treating legacy implicit values as auto.
+
+        Only values the user explicitly pinned (recorded by
+        ``polish_provider_explicit``) override auto-follow.  Old databases that
+        stored the historical local default without that marker behave as auto
+        so switching the translation source keeps polish in sync.
+        """
+        raw = (self.db.get_setting("polish_provider", "auto") or "auto").strip().lower()
+        if raw not in {"auto", "local", "cloud"}:
+            return "auto"
+        if raw in {"local", "cloud"} and not polish_provider_is_explicit(self.db, raw):
+            return "auto"
+        return raw
+
+    def _choose_polish_route(
+        self,
+        *,
+        provider: str,
+        local_url: str,
+        openai_url: str,
+        openai_key: str,
+        openai_model: str,
+    ) -> str:
+        """Resolve the effective polish route: explicit choice first, then intuitive auto."""
+        polish_source = self._polish_provider_source()
+        if polish_source == "cloud":
+            return "cloud"
+        if polish_source == "local":
+            return "local"
+        # Auto follows whichever LLM the user is actively using for translation.
+        if provider == "openai":
+            return "cloud"
+        if provider == "local":
+            return "local"
+        if local_url and not self._cloud_llm_ready(openai_url, openai_key, openai_model):
+            return "local"
+        if self._cloud_llm_ready(openai_url, openai_key, openai_model):
+            return "cloud"
+        return "local"
+
+    def _cloud_target(self) -> tuple[str, str, str, bool, str]:
+        api_format = (self.db.get_setting("openai_format", "openai") or "openai").strip().lower()
+        if api_format not in CLOUD_API_FORMATS:
+            api_format = "openai"
+        url = self.db.get_setting("openai_base_url", "https://api.deepseek.com/v1").strip()
+        key = self.db.get_setting("openai_api_key", "").strip()
+        model = self.db.get_setting("openai_model", "deepseek-chat").strip()
+        return url, key, model, is_local_endpoint(url), api_format
+
+    def _local_target(self) -> tuple[str, str, str, bool, str]:
+        url = self.db.get_setting("local_base_url", "http://127.0.0.1:8081/v1").strip()
+        key = self.db.get_setting("local_api_key", "").strip()
+        model = self.db.get_setting("local_model", "ggml-org/gemma-4-E2B-it-GGUF:Q4_0").strip()
+        return url, key, model, True, "openai"
+
     def _resolve_llm_target(self, task: str = "polish") -> tuple[str, str, str, bool, str]:
         """Return ``(base_url, api_key, model, is_local, api_format)`` for *task*."""
         provider = self.db.get_setting("provider", "mymemory")
         local_url = self.db.get_setting("local_base_url", "http://127.0.0.1:8081/v1").strip()
-        local_model = self.db.get_setting("local_model", "ggml-org/gemma-4-E2B-it-GGUF:Q4_0").strip()
-        local_key = self.db.get_setting("local_api_key", "").strip()
-        openai_format = (self.db.get_setting("openai_format", "openai") or "openai").strip().lower()
-        if openai_format not in CLOUD_API_FORMATS:
-            openai_format = "openai"
         openai_url = self.db.get_setting("openai_base_url", "https://api.deepseek.com/v1").strip()
         openai_key = self.db.get_setting("openai_api_key", "").strip()
         openai_model = self.db.get_setting("openai_model", "deepseek-chat").strip()
 
         if task == "translate":
             if provider == "openai":
-                return openai_url, openai_key, openai_model, is_local_endpoint(openai_url), openai_format
-            return local_url, local_key, local_model, True, "openai"
+                return self._cloud_target()
+            return self._local_target()
 
-        polish_source = (self.db.get_setting("polish_provider", "auto") or "auto").strip().lower()
-        if polish_source == "cloud":
-            return openai_url, openai_key, openai_model, is_local_endpoint(openai_url), openai_format
-        if polish_source == "local":
-            return local_url, local_key, local_model, True, "openai"
+        route = self._choose_polish_route(
+            provider=provider,
+            local_url=local_url,
+            openai_url=openai_url,
+            openai_key=openai_key,
+            openai_model=openai_model,
+        )
+        if route == "cloud":
+            return self._cloud_target()
+        return self._local_target()
 
-        if provider == "openai":
-            return openai_url, openai_key, openai_model, is_local_endpoint(openai_url), openai_format
-        if provider == "local":
-            return local_url, local_key, local_model, True, "openai"
-        if local_url:
-            return local_url, local_key, local_model, is_local_endpoint(local_url), "openai"
-        if openai_key and openai_url:
-            return openai_url, openai_key, openai_model, is_local_endpoint(openai_url), openai_format
-        return local_url or "http://127.0.0.1:8081/v1", local_key, local_model, True, "openai"
+    def get_polish_target_info(self) -> dict[str, object]:
+        """Describe the configured and effective polish target for UI and error hints."""
+        provider = self.db.get_setting("provider", "mymemory")
+        local_url = self.db.get_setting("local_base_url", "http://127.0.0.1:8081/v1").strip()
+        openai_url = self.db.get_setting("openai_base_url", "https://api.deepseek.com/v1").strip()
+        openai_key = self.db.get_setting("openai_api_key", "").strip()
+        openai_model = self.db.get_setting("openai_model", "deepseek-chat").strip()
+        source = self._polish_provider_source()
+        effective = self._choose_polish_route(
+            provider=provider,
+            local_url=local_url,
+            openai_url=openai_url,
+            openai_key=openai_key,
+            openai_model=openai_model,
+        )
+        if effective == "cloud":
+            base_url, _, model, is_local, api_format = self._cloud_target()
+        else:
+            base_url, _, model, is_local, api_format = self._local_target()
+        return {
+            "source": source,
+            "effective": effective,
+            "base_url": base_url,
+            "model": model,
+            "is_local": is_local,
+            "api_format": api_format,
+        }
 
     def _resolve_llm_config(self) -> tuple[str, str, str, bool]:
         """Return ``(base_url, api_key, model, is_local)`` for LLM-powered tasks."""
@@ -426,20 +583,49 @@ class Translator:
         text = (text or "").strip()
         if not text:
             raise TranslationError("没有可润色的文字")
-        style_key = style if style in POLISH_STYLES else self.db.get_setting("polish_style", "fluent")
-        if style_key not in POLISH_STYLES:
-            style_key = "fluent"
-        style_label, _, style_desc_en = POLISH_STYLES[style_key]
-        language = detect_language(text)
+        style_key = self._normalize_polish_style(style)
         base_url, api_key, model, is_local, api_format = self._resolve_llm_target("polish")
         sig, protect_markup, custom_prompt = self._polish_signature()
-        cache_key = (sig, style_key, text)
-        with self._lock:
-            hit = self._polish_cache.get(cache_key)
-        if hit is not None:
-            if on_chunk is not None:
-                on_chunk(hit.polished)
-            return hit
+        return self._polish_with_config(
+            text,
+            style_key,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            is_local=is_local,
+            api_format=api_format,
+            protect_markup=protect_markup,
+            custom_prompt=custom_prompt,
+            cache_key=(sig, style_key, text),
+            on_chunk=on_chunk,
+            cancel_event=cancel_event,
+        )
+
+    def _polish_with_config(
+        self,
+        text: str,
+        style_key: str,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        is_local: bool,
+        api_format: str,
+        protect_markup: bool,
+        custom_prompt: str,
+        cache_key: tuple[str, str, str] | None,
+        on_chunk: Callable[[str], None] | None,
+        cancel_event: threading.Event | None,
+    ) -> PolishResult:
+        style_label, _, style_desc_en = POLISH_STYLES[style_key]
+        language = detect_language(text)
+        if cache_key is not None:
+            with self._lock:
+                hit = self._polish_cache.get(cache_key)
+            if hit is not None:
+                if on_chunk is not None:
+                    on_chunk(hit.polished)
+                return hit
 
         masked_text, protected_spans = (
             _mask_protected_spans(text) if protect_markup else (text, [])
@@ -522,15 +708,16 @@ class Translator:
             polished=polished,
             style=style_key,
             style_label=style_label,
-            provider=used_model or "本地模型",
+            provider=used_model or ("本地模型" if is_local else "云端模型"),
             language=language,
         )
-        with self._lock:
-            self._polish_cache[cache_key] = result
-            self._polish_order.append(cache_key)
-            while len(self._polish_order) > 40:
-                old = self._polish_order.pop(0)
-                self._polish_cache.pop(old, None)
+        if cache_key is not None:
+            with self._lock:
+                self._polish_cache[cache_key] = result
+                self._polish_order.append(cache_key)
+                while len(self._polish_order) > 40:
+                    old = self._polish_order.pop(0)
+                    self._polish_cache.pop(old, None)
         return result
 
     def _run_polish_completion(
@@ -968,9 +1155,17 @@ class Translator:
             response.close()
             body_retry = dict(body)
             body_retry.pop("chat_template_kwargs", None)
-            response = self.session.post(
-                url, headers=headers, json=body_retry, proxies=proxies, stream=stream, timeout=timeout_s
-            )
+            try:
+                response = self.session.post(
+                    url, headers=headers, json=body_retry, proxies=proxies, stream=stream, timeout=timeout_s
+                )
+            except requests.ConnectionError as exc:
+                if local_mode:
+                    raise TranslationError(
+                        f"无法连接本地模型服务（{base_url}），请先启动本地模型",
+                        detail=str(exc),
+                    ) from exc
+                raise
             self._register_response(cancel_event, response)
 
         if response.status_code >= 400:
@@ -1085,6 +1280,13 @@ class Translator:
                     chunk = json.loads(data_str)
                 except Exception:
                     continue
+                if isinstance(chunk, dict) and chunk.get("error"):
+                    err = chunk.get("error")
+                    err_msg = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                    raise TranslationError(
+                        f"模型接口返回错误：{err_msg[:160]}",
+                        detail=json.dumps(chunk, ensure_ascii=False)[:500],
+                    )
                 delta, model_override = self._extract_sse_delta(api_format, chunk)
                 if model_override:
                     used_model = model_override

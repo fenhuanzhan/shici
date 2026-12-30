@@ -51,10 +51,18 @@ from ui.animation import (
     fade_in_widget,
     fade_in_window,
     fade_out_window,
+    reduced_motion,
     stop_anim,
 )
 from ui.icons import icon, logo_pixmap
 from ui.particles import ParticleBurst, burst, dissolve_widget
+from ui.popup_format import (
+    ERROR_TITLES,
+    classify_error,
+    has_pos,
+    parse_word_senses,
+    render_senses_html,
+)
 from ui.widgets import ElidedLabel, Pill, apply_text_density, icon_button, make_button
 
 _FLAGS = (
@@ -71,7 +79,7 @@ TRANSLATION_ENGINES: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def _paint_card_shadow(painter: QPainter, card: QWidget, radius: float, layers: int = 7) -> None:
+def _paint_card_shadow(painter: QPainter, card: QWidget, radius: float, layers: int = 4) -> None:
     """Draw a cheap, anti-aliased drop shadow behind a rounded card without QGraphicsDropShadowEffect."""
     if not card.isVisible():
         return
@@ -82,14 +90,14 @@ def _paint_card_shadow(painter: QPainter, card: QWidget, radius: float, layers: 
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setPen(Qt.PenStyle.NoPen)
     for i in range(layers, 0, -1):
-        alpha = max(2, int(24 * ((layers - i + 1) / layers) ** 1.6))
-        spread = i * 1.4
-        offset_y = i * 0.75
+        alpha = max(2, int(16 * ((layers - i + 1) / layers) ** 1.6))
+        spread = i * 1.2
+        offset_y = i * 0.65
         painter.setBrush(QColor(24, 38, 30, alpha))
         painter.drawRoundedRect(
             base.adjusted(-spread, -spread + offset_y, spread, spread + offset_y),
-            radius + spread * 0.4,
-            radius + spread * 0.4,
+            radius + spread * 0.35,
+            radius + spread * 0.35,
         )
     painter.restore()
 
@@ -182,11 +190,11 @@ def _make_popup_scroll(content: QWidget) -> QScrollArea:
 
 
 class _StylePulseBar(QWidget):
-    """Lightweight 3px GPU-friendly progress bar for polish generation & cached switches."""
+    """Lightweight 2px hairline divider that doubles as a progress indicator when busy."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setFixedHeight(3)
+        self.setFixedHeight(2)
         self._mode = "idle"  # "idle" | "busy" | "flash"
         self._phase = 0.0
         self._timer = QTimer(self)
@@ -196,11 +204,18 @@ class _StylePulseBar(QWidget):
     def start_busy(self) -> None:
         self._mode = "busy"
         self._phase = 0.0
+        if reduced_motion():
+            self._timer.stop()
+            self.update()
+            return
         if not self._timer.isActive():
             self._timer.start()
         self.update()
 
     def flash_done(self) -> None:
+        if reduced_motion():
+            self.stop()
+            return
         self._mode = "flash"
         self._phase = 0.0
         if not self._timer.isActive():
@@ -224,26 +239,34 @@ class _StylePulseBar(QWidget):
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        if self._mode == "idle":
-            return
         w = max(1, self.width())
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(216, 205, 186, 120))
-        painter.drawRoundedRect(QRectF(0, 0, w, 3), 1.5, 1.5)
+        if self._mode == "idle":
+            painter.setBrush(QColor(theme.LINE))
+            painter.drawRect(QRectF(0, 0.5, w, 1.0))
+            painter.end()
+            return
+        painter.setBrush(QColor(theme.LINE))
+        painter.drawRoundedRect(QRectF(0, 0, w, 2), 1.0, 1.0)
         if self._mode == "busy":
-            bar_w = max(44.0, w * 0.28)
-            x = -bar_w + self._phase * (w + bar_w) / 1.35
-            painter.setBrush(QColor(theme.ACCENT))
-            painter.drawRoundedRect(QRectF(x, 0, bar_w, 3), 1.5, 1.5)
+            if reduced_motion():
+                bar_w = max(36.0, w * 0.4)
+                painter.setBrush(QColor(theme.ACCENT))
+                painter.drawRoundedRect(QRectF(0, 0, bar_w, 2), 1.0, 1.0)
+            else:
+                bar_w = max(44.0, w * 0.28)
+                x = -bar_w + self._phase * (w + bar_w) / 1.35
+                painter.setBrush(QColor(theme.MOSS))
+                painter.drawRoundedRect(QRectF(x, 0, bar_w, 2), 1.0, 1.0)
         else:
             alpha = max(0, int(230 * (1.0 - max(0.0, self._phase - 0.35) / 0.8)))
             bar_w = min(float(w), max(24.0, w * min(1.0, self._phase * 1.15)))
-            color = QColor(theme.ACCENT)
+            color = QColor(theme.MOSS)
             color.setAlpha(alpha)
             painter.setBrush(color)
-            painter.drawRoundedRect(QRectF(0, 0, bar_w, 3), 1.5, 1.5)
+            painter.drawRoundedRect(QRectF(0, 0, bar_w, 2), 1.0, 1.0)
         painter.end()
 
 
@@ -255,6 +278,7 @@ class TranslationPopup(QWidget):
     translate_current_requested = Signal()
     engine_toggle_requested = Signal()
     engine_selected = Signal(str)
+    polish_source_selected = Signal(str)
     speak_requested = Signal(str, str)
     dismissed = Signal()
 
@@ -263,13 +287,15 @@ class TranslationPopup(QWidget):
         self.setWindowFlags(_FLAGS)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle("拾词 · 翻译")
-        self.setFixedWidth(564)
         self._mode = "translate"  # "translate" | "polish"
         self._engine_mode = "mymemory"
+        self._polish_source = "auto"
+        self._polish_effective = "local"
         self._polish_style = "fluent"
         self._polish_results: dict[str, PolishResult] = {}
-        self._polish_source_key = ""
+        self._polish_source_key: tuple[str, str] | tuple[()] = ()
         self._show_polish_diff = True
+        self._translation_first = False
         self._captured: CapturedSelection | None = None
         self._result: TranslationResult | None = None
         self._polish_result: PolishResult | None = None
@@ -289,50 +315,52 @@ class TranslationPopup(QWidget):
         self._outside_timer = QTimer(self)
         self._outside_timer.setInterval(45)
         self._outside_timer.timeout.connect(self._poll_outside_dismiss)
+        self._pulse_delay = QTimer(self)
+        self._pulse_delay.setSingleShot(True)
+        self._pulse_delay.setInterval(150)
+        self._pulse_delay.timeout.connect(self._on_pulse_delay)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 14, 18, 20)
+        outer.setContentsMargins(theme.SPACE_M, theme.SPACE_S, theme.SPACE_M, theme.SPACE_M + 2)
         self._card = QFrame()
         self._card.setObjectName("PopupCard")
         outer.addWidget(self._card)
         layout = QVBoxLayout(self._card)
-        layout.setContentsMargins(18, 14, 18, 15)
-        layout.setSpacing(9)
+        layout.setContentsMargins(theme.SPACE_L, theme.SPACE_M, theme.SPACE_L, theme.SPACE_M)
+        layout.setSpacing(theme.SPACE_S)
+        self._card_layout = layout
 
         header = QHBoxLayout()
-        header.setSpacing(4)
+        header.setSpacing(theme.SPACE_XS)
         self.from_label = ElidedLabel("译文")
         self.from_label.setObjectName("PopupKicker")
         header.addWidget(self.from_label, 1)
         self.provider_chip = QPushButton("词典优先 ▾")
-        self.provider_chip.setObjectName("FilterChip")
-        self.provider_chip.setStyleSheet(
-            "QPushButton#FilterChip { padding: 2px 9px; font-size: 11px; border-radius: 10px; }"
-        )
+        self.provider_chip.setObjectName("PopupChip")
         self.provider_chip.setToolTip("点击直接切换翻译源")
         self.provider_chip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.provider_chip.clicked.connect(self._open_provider_menu)
         self.provider_chip.setVisible(False)
         header.addWidget(self.provider_chip)
-        self.speak_button = icon_button("speaker", "朗读原文", size=17)
-        self.speak_button.clicked.connect(self._speak)
-        self.copy_button = icon_button("copy", "复制结果", size=17)
-        self.copy_button.clicked.connect(self._copy)
-        self.pin_button = icon_button("pin", "钉住，不随点击外部关闭", size=17)
+        self.pin_button = icon_button("pin", "钉住，不随点击外部关闭", size=16)
         self.pin_button.setCheckable(True)
         self.pin_button.toggled.connect(self._set_pinned)
-        self.close_button = icon_button("close", "关闭", size=17)
+        self.close_button = icon_button("close", "关闭", size=16)
         self.close_button.clicked.connect(lambda: self.dismiss(animated=True))
-        for button in (self.speak_button, self.copy_button, self.pin_button, self.close_button):
+        for button in (self.pin_button, self.close_button):
             header.addWidget(button)
         layout.addLayout(header)
 
+        self.source_block = QWidget()
+        source_block_layout = QVBoxLayout(self.source_block)
+        source_block_layout.setContentsMargins(0, 0, 0, 0)
+        source_block_layout.setSpacing(theme.SPACE_XS)
         title_row = QHBoxLayout()
-        title_row.setSpacing(8)
+        title_row.setSpacing(theme.SPACE_S)
         self.source_label = QLabel()
         self.source_label.setObjectName("PopupSource")
         self.source_label.setWordWrap(True)
-        self.source_label.setContentsMargins(0, 1, 2, 5)
+        self.source_label.setContentsMargins(0, 1, 2, 2)
         self.source_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.source_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.source_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -340,8 +368,14 @@ class TranslationPopup(QWidget):
         self.source_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         title_row.addWidget(self.source_scroll, 1)
         self.kind_pill = Pill("单词")
+        self.kind_pill.setVisible(False)
         title_row.addWidget(self.kind_pill, 0, Qt.AlignmentFlag.AlignTop)
-        layout.addLayout(title_row)
+        source_block_layout.addLayout(title_row)
+        self.phonetic_label = QLabel()
+        self.phonetic_label.setObjectName("PopupPhonetic")
+        self.phonetic_label.setVisible(False)
+        source_block_layout.addWidget(self.phonetic_label)
+        layout.addWidget(self.source_block)
 
         self.style_bar = QWidget()
         style_layout = QHBoxLayout(self.style_bar)
@@ -393,27 +427,23 @@ class TranslationPopup(QWidget):
         layout.addWidget(self.engine_bar)
 
         self.style_pulse = _StylePulseBar(self)
-        self.style_pulse.setVisible(False)
+        self.style_pulse.setVisible(True)
         layout.addWidget(self.style_pulse)
 
         self.body_widget = QWidget()
         body_layout = QVBoxLayout(self.body_widget)
         body_layout.setContentsMargins(0, 0, 0, 0)
-        body_layout.setSpacing(8)
-
-        self.phonetic_label = QLabel()
-        self.phonetic_label.setObjectName("Phonetic")
-        body_layout.addWidget(self.phonetic_label)
+        body_layout.setSpacing(theme.SPACE_S)
 
         self.result_box = QFrame()
         self.result_box.setObjectName("PopupResultBox")
         result_layout = QVBoxLayout(self.result_box)
-        result_layout.setContentsMargins(13, 10, 13, 12)
+        result_layout.setContentsMargins(0, 0, 0, 0)
         result_layout.setSpacing(0)
         self.translation_label = QLabel()
         self.translation_label.setObjectName("PopupTranslation")
         self.translation_label.setWordWrap(True)
-        self.translation_label.setContentsMargins(0, 1, 2, 6)
+        self.translation_label.setContentsMargins(0, 1, 2, 4)
         self.translation_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.translation_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.translation_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -426,7 +456,7 @@ class TranslationPopup(QWidget):
         self.context_box.setObjectName("ContextBox")
         context_layout = QHBoxLayout(self.context_box)
         context_layout.setContentsMargins(10, 7, 10, 7)
-        context_layout.setSpacing(8)
+        context_layout.setSpacing(theme.SPACE_S)
         self.context_label = QLabel()
         self.context_label.setObjectName("PopupContext")
         self.context_label.setWordWrap(True)
@@ -434,12 +464,11 @@ class TranslationPopup(QWidget):
         body_layout.addWidget(self.context_box)
         layout.addWidget(self.body_widget)
 
-        layout.addSpacing(1)
         footer = QHBoxLayout()
-        footer.setSpacing(6)
+        footer.setSpacing(theme.SPACE_XS + 2)
         self.status_label = QLabel("")
         self.status_label.setObjectName("PopupStatus")
-        self.status_label.setWordWrap(True)
+        self.status_label.setWordWrap(False)
         footer.addWidget(self.status_label, 1)
         self.retry_button = make_button("重试", "ghost")
         self.retry_button.setVisible(False)
@@ -457,15 +486,61 @@ class TranslationPopup(QWidget):
         self.replace_button.setVisible(False)
         self.replace_button.clicked.connect(lambda: self.replace_requested.emit())
         footer.addWidget(self.replace_button)
-        self.save_button = make_button("收藏到生词本", "accent", icon_name="plus")
+        self.speak_button = icon_button("speaker", "朗读原文", size=16)
+        self.speak_button.clicked.connect(self._speak)
+        self.copy_button = icon_button("copy", "复制结果", size=16)
+        self.copy_button.clicked.connect(self._copy)
+        footer.addWidget(self.speak_button)
+        footer.addWidget(self.copy_button)
+        self.save_button = make_button("收藏", "primary", icon_name="plus")
+        self.save_button.setToolTip("收藏到生词本（Ctrl+Enter）")
         self.save_button.clicked.connect(self._primary_action)
         footer.addWidget(self.save_button)
         layout.addLayout(footer)
+        self._apply_width("word")
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
-        _paint_card_shadow(painter, self._card, 18.0)
+        _paint_card_shadow(painter, self._card, float(theme.RADIUS_L))
         painter.end()
+
+    def _on_pulse_delay(self) -> None:
+        if self._mode == "translate" and self._result is None and self.isVisible() and not self._closing:
+            self.style_pulse.start_busy()
+
+    def _apply_width(self, density: str) -> None:
+        target = theme.POPUP_WIDTH_TEXT if density in {"sentence", "polish"} else theme.POPUP_WIDTH_WORD
+        anchor = self.pos() if self.isVisible() else QCursor.pos()
+        screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
+        if screen:
+            max_w = max(320, screen.availableGeometry().width() - 16)
+            target = min(target, max_w)
+        if self.width() != target:
+            self.setFixedWidth(target)
+
+    def _apply_reading_order(self, translation_first: bool) -> None:
+        target = bool(translation_first)
+        if self._translation_first == target:
+            return
+        self._translation_first = target
+        widgets = (
+            self.source_block,
+            self.style_bar,
+            self.engine_bar,
+            self.style_pulse,
+            self.body_widget,
+        )
+        for w in widgets:
+            self._card_layout.removeWidget(w)
+        ordered = (
+            (self.body_widget, self.style_pulse, self.source_block, self.style_bar, self.engine_bar)
+            if target
+            else (self.source_block, self.style_bar, self.engine_bar, self.style_pulse, self.body_widget)
+        )
+        for idx, w in enumerate(ordered, start=1):
+            self._card_layout.insertWidget(idx, w)
+        self.source_label.setProperty("secondary", "true" if target else "false")
+        self._repolish(self.source_label)
 
     # ------------------------------------------------------------------ content
     def set_modal_guard(self, active: bool) -> None:
@@ -512,45 +587,99 @@ class TranslationPopup(QWidget):
         self._sync_engine_controls(target)
         self.engine_selected.emit(target)
 
+    def _sync_polish_controls(self, source: str = "auto", effective: str = "local") -> None:
+        self._polish_source = source if source in {"auto", "local", "cloud"} else "auto"
+        self._polish_effective = effective if effective in {"local", "cloud"} else "local"
+        target_label = "云端模型" if self._polish_effective == "cloud" else "本地模型"
+        self.provider_chip.setText(f"润色：{target_label} ▾")
+        if self._polish_source == "auto":
+            tip = f"润色来源：自动（当前跟随翻译源，使用{target_label}）。点击可切换"
+        else:
+            tip = f"润色来源：{target_label}（已固定）。点击可切换"
+        self.provider_chip.setToolTip(tip)
+
+    def clear_polish_session_cache(self) -> None:
+        self._polish_results.clear()
+        self._polish_source_key: tuple[str, str] | tuple[()] = ()
+
     def _open_provider_menu(self) -> None:
         menu = QMenu(self)
         actions: dict[Any, str] = {}
-        for key, label, _short in TRANSLATION_ENGINES:
-            act = menu.addAction(
-                icon("check", theme.ACCENT, 15) if key == self._engine_mode else QIcon(),
-                label,
+        if self._mode == "polish":
+            current_target = "云端模型" if self._polish_effective == "cloud" else "本地模型"
+            items = (
+                ("auto", f"自动（跟随翻译源，当前：{current_target}）"),
+                ("cloud", "云端大模型"),
+                ("local", "本地大模型"),
             )
-            actions[act] = key
+            active = self._polish_source
+            for key, label in items:
+                act = menu.addAction(
+                    icon("check", theme.ACCENT, 15) if key == active else QIcon(),
+                    label,
+                )
+                actions[act] = key
+        else:
+            for key, label, _short in TRANSLATION_ENGINES:
+                act = menu.addAction(
+                    icon("check", theme.ACCENT, 15) if key == self._engine_mode else QIcon(),
+                    label,
+                )
+                actions[act] = key
         self.set_modal_guard(True)
         try:
             chosen = menu.exec(self.provider_chip.mapToGlobal(QPoint(0, self.provider_chip.height() + 4)))
         finally:
             self.set_modal_guard(False)
-        if chosen in actions:
+        if chosen not in actions:
+            return
+        if self._mode == "polish":
+            target = actions[chosen]
+            self._sync_polish_controls(
+                target,
+                self._polish_effective if target == "auto" else target,
+            )
+            self.polish_source_selected.emit(target)
+        else:
             self._select_engine(actions[chosen])
 
-    def _reset_session_polish_if_needed(self, text: str) -> None:
-        key = (text or "").strip()
+    def _reset_session_polish_if_needed(self, text: str, effective: str | None = None) -> None:
+        route = effective if effective in {"local", "cloud"} else self._polish_effective
+        key = ((text or "").strip(), route)
         if key != self._polish_source_key:
             self._polish_results.clear()
             self._polish_source_key = key
 
-    def get_cached_polish(self, style: str) -> PolishResult | None:
+    def get_cached_polish(self, style: str, effective: str | None = None) -> PolishResult | None:
         if not self._captured:
             return None
-        key = (self._captured.text or "").strip()
+        route = effective if effective in {"local", "cloud"} else self._polish_effective
+        key = ((self._captured.text or "").strip(), route)
         if key != self._polish_source_key:
             return None
         return self._polish_results.get(style)
 
     def _sync_text_bounds(self, *, keep_result_min: bool = False) -> None:
         self.setMinimumHeight(0)
-        popup_w = max(460, self.width() or 564)
-        card_inner_w = popup_w - 36 - 2 - 36
-        pill_w = (self.kind_pill.sizeHint().width() + 10) if self.kind_pill.isVisible() else 0
-        source_avail_w = max(140, card_inner_w - pill_w - 14)
-        src_h = max(26, _wrapped_label_height(self.source_label, source_avail_w))
-        src_cap = 188
+        popup_w = max(320, self.width() or theme.POPUP_WIDTH_WORD)
+        outer_m = self.layout().contentsMargins() if self.layout() else None
+        card_m = self._card_layout.contentsMargins()
+        outer_lr = (outer_m.left() + outer_m.right()) if outer_m else 0
+        card_lr = card_m.left() + card_m.right()
+        card_inner_w = max(180, popup_w - outer_lr - 2 - card_lr)
+        pill_w = (self.kind_pill.sizeHint().width() + theme.SPACE_S) if not self.kind_pill.isHidden() else 0
+        source_avail_w = max(140, card_inner_w - pill_w - (theme.SPACE_S if pill_w else 0))
+        src_h = max(24, _wrapped_label_height(self.source_label, source_avail_w))
+        if self._translation_first:
+            self.source_label.ensurePolished()
+            sm = self.source_label.contentsMargins()
+            probe = QTextDocument()
+            probe.setDocumentMargin(0)
+            probe.setDefaultFont(self.source_label.font())
+            probe.setPlainText("Ag\nBg\nCg")
+            src_cap = int(math.ceil(probe.size().height())) + sm.top()
+        else:
+            src_cap = 188
         if src_h <= src_cap:
             self.source_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.source_scroll.setFixedHeight(src_h)
@@ -567,8 +696,11 @@ class TranslationPopup(QWidget):
         )
         screen_h = screen.availableGeometry().height() if screen else 900
         max_res_h = max(240, min(360, screen_h - 320))
-        res_avail_w = max(160, card_inner_w - 2 - 26 - 14)
-        res_h = max(28, _wrapped_label_height(self.translation_label, res_avail_w))
+        res_layout = self.result_box.layout()
+        res_m = res_layout.contentsMargins() if res_layout else None
+        res_lr = (res_m.left() + res_m.right()) if res_m else 0
+        res_avail_w = max(160, card_inner_w - res_lr - 10)
+        res_h = max(26, _wrapped_label_height(self.translation_label, res_avail_w))
         res_box_h = min(res_h, max_res_h)
         if keep_result_min and self.result_scroll.height() > res_box_h:
             res_box_h = self.result_scroll.height()
@@ -584,7 +716,7 @@ class TranslationPopup(QWidget):
         if not keep_result_min:
             self.result_box.setMinimumHeight(0)
 
-        if self.context_box.isVisible():
+        if not self.context_box.isHidden():
             ctx_h = max(18, _wrapped_label_height(self.context_label, card_inner_w - 24))
             self.context_label.setMinimumHeight(ctx_h)
         else:
@@ -613,8 +745,9 @@ class TranslationPopup(QWidget):
             self._set_passive(True)
         self.result_box.setMinimumHeight(0)
         self._set_result_loading(True)
+        self._pulse_delay.stop()
         self.style_pulse.stop()
-        self.style_pulse.setVisible(False)
+        self.style_pulse.setVisible(True)
         source = captured.text or ""
         self.from_label.set_full_text(
             f"{captured.app_name or '屏幕取词'} · {captured.window_title}"
@@ -623,34 +756,36 @@ class TranslationPopup(QWidget):
         )
         self.source_label.setText(_clip(source, 1200))
         self.source_label.setToolTip(source if len(source) > 1200 else "")
-        apply_text_density(self.source_label, source, captured.kind)
+        density = apply_text_density(self.source_label, source, captured.kind)
+        self._apply_width(density)
+        self._apply_reading_order(density == "sentence")
         self.style_bar.setVisible(False)
         self.engine_bar.setVisible(False)
         self.provider_chip.setVisible(False)
         self.diff_toggle_chip.setVisible(False)
         self.phonetic_label.setText("")
         self.phonetic_label.setVisible(False)
-        self.kind_pill.setObjectName("Pill")
-        self._repolish(self.kind_pill)
-        self.kind_pill.setText({"word": "单词", "phrase": "短语", "sentence": "句子"}.get(captured.kind, "词"))
-        self.kind_pill.setVisible(True)
+        self.kind_pill.setVisible(False)
         self.translation_label.setTextFormat(Qt.TextFormat.PlainText)
         self.translation_label.setText("正在翻译…")
         self.translation_label.setToolTip("")
         apply_text_density(self.translation_label, "", captured.kind)
         self._set_status_style(error=False)
-        self.status_label.setText("正在连接翻译引擎")
+        self.status_label.setText("")
+        self.status_label.setToolTip("")
         self.retry_button.setVisible(False)
         self.engine_switch_button.setVisible(False)
         self.mode_switch_button.setVisible(False)
         self.replace_button.setVisible(False)
+        self.copy_button.setVisible(True)
         self.save_button.setVisible(True)
         self.save_button.setEnabled(False)
-        self.save_button.setIcon(icon("plus", theme.CREAM, 17))
-        self.save_button.setText("正在翻译…")
-        self._set_context(captured.context)
+        self.save_button.setIcon(icon("plus", theme.CREAM, 16))
+        self.save_button.setText("收藏")
+        self._set_context(captured.context, captured.text)
         self._sync_text_bounds()
         self._show_or_morph(relocate=relocate)
+        self._pulse_delay.start()
 
     def present_result(
         self, captured: CapturedSelection, result: TranslationResult, *, engine_mode: str = "mymemory"
@@ -666,8 +801,9 @@ class TranslationPopup(QWidget):
         self._set_passive(False)
         self.result_box.setMinimumHeight(0)
         self._set_result_loading(False)
+        self._pulse_delay.stop()
         self.style_pulse.stop()
-        self.style_pulse.setVisible(False)
+        self.style_pulse.setVisible(True)
         source = result.source or captured.text or ""
         self.from_label.set_full_text(
             f"{captured.app_name or '屏幕取词'} · {captured.window_title}"
@@ -677,19 +813,28 @@ class TranslationPopup(QWidget):
         self.source_label.setText(_clip(source, 1200))
         self.source_label.setToolTip(source if len(source) > 1200 else "")
         kind = result.kind or captured.kind
-        apply_text_density(self.source_label, source, kind)
+        density = apply_text_density(self.source_label, source, kind)
+        self._apply_width(density)
+        self._apply_reading_order(density == "sentence")
         self.style_bar.setVisible(False)
         self.engine_bar.setVisible(False)
         self.diff_toggle_chip.setVisible(False)
         phonetic = (result.phonetic or "").strip("/ ")
         self.phonetic_label.setText(f"/{phonetic}/" if phonetic else "")
         self.phonetic_label.setVisible(bool(phonetic))
-        self.kind_pill.setObjectName("Pill")
-        self._repolish(self.kind_pill)
-        self.kind_pill.setText({"word": "单词", "phrase": "短语", "sentence": "句子"}.get(kind, "词"))
-        self.kind_pill.setVisible(True)
-        self.translation_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.translation_label.setText(_clip(result.translation, 3000))
+        self.kind_pill.setVisible(False)
+        raw_tr = (result.translation or "").strip()[:3000]
+        senses_html: str | None = None
+        if kind in {"word", "phrase"}:
+            senses = parse_word_senses(raw_tr)
+            if has_pos(senses):
+                senses_html = render_senses_html(senses, theme.MUTED, theme.INK)
+        if senses_html:
+            self.translation_label.setTextFormat(Qt.TextFormat.RichText)
+            self.translation_label.setText(senses_html)
+        else:
+            self.translation_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.translation_label.setText(_clip(result.translation, 3000))
         self.translation_label.setToolTip(result.translation if len(result.translation) > 3000 else "")
         apply_text_density(self.translation_label, result.translation, kind)
         provider = {
@@ -699,31 +844,44 @@ class TranslationPopup(QWidget):
             "deepl": "DeepL",
             "google": "Google",
         }.get(result.provider, result.provider)
+        is_offline_dict = "离线词典" in provider
         note_text = result.note or ""
-        if "离线词典" in provider and note_text.startswith("本地词典"):
+        if is_offline_dict and note_text.startswith("本地词典"):
             note_text = note_text.replace("本地词典 · ", "").strip()
-        note = f" · {_clip(note_text, 24)}" if note_text else ""
         self._set_status_style(error=False)
-        self.status_label.setText(f"{provider}{note} · Ctrl+Enter 收藏")
+        status_text = f"{provider} · 离线" if is_offline_dict else provider
+        tip_parts = [status_text]
+        if note_text:
+            tip_parts.append(note_text)
+        tip_parts.append("Ctrl+Enter 收藏")
+        self.status_label.setText(status_text)
+        self.status_label.setToolTip(" · ".join(tip_parts))
         self.retry_button.setVisible(False)
         self._sync_engine_controls(engine_mode)
         self.provider_chip.setVisible(True)
-        self.engine_switch_button.setVisible(True)
+        self.engine_switch_button.setVisible(False)
         self.mode_switch_button.setIcon(icon("wand", theme.INK_SOFT, 16))
         self.mode_switch_button.setText("润色")
         self.mode_switch_button.setToolTip("对原文进行表达润色")
         self.mode_switch_button.setVisible(True)
         self.replace_button.setVisible(False)
+        self.copy_button.setVisible(True)
         self.save_button.setVisible(True)
         self.save_button.setEnabled(True)
-        self.save_button.setIcon(icon("plus", theme.CREAM, 17))
-        self.save_button.setText("收藏到生词本")
-        self._set_context(captured.context)
+        self.save_button.setIcon(icon("plus", theme.CREAM, 16))
+        self.save_button.setText("收藏")
+        self._set_context(captured.context, captured.text)
         self._sync_text_bounds()
         self._show_or_morph()
 
     def present_polish_loading(
-        self, captured: CapturedSelection, style: str = "fluent", *, keep_position: bool = False
+        self,
+        captured: CapturedSelection,
+        style: str = "fluent",
+        *,
+        keep_position: bool = False,
+        polish_source: str = "auto",
+        polish_effective: str = "local",
     ) -> None:
         self._burst_token += 1
         already_visible = self.isVisible() and not self._closing
@@ -742,7 +900,11 @@ class TranslationPopup(QWidget):
         self._mode = "polish"
         self._captured = captured
         self._polish_result = None
-        self._reset_session_polish_if_needed(captured.text)
+        self._pulse_delay.stop()
+        self._apply_reading_order(False)
+        self._apply_width("sentence")
+        self._sync_polish_controls(polish_source, polish_effective)
+        self._reset_session_polish_if_needed(captured.text, polish_effective)
         self._saved = False
         self._outside_timer.stop()
         # Only use WA_ShowWithoutActivating before initial show(); toggling it
@@ -757,7 +919,7 @@ class TranslationPopup(QWidget):
         apply_text_density(self.source_label, source, captured.kind)
         self.style_bar.setVisible(True)
         self.engine_bar.setVisible(False)
-        self.provider_chip.setVisible(False)
+        self.provider_chip.setVisible(True)
         self.style_pulse.setVisible(True)
         self.style_pulse.start_busy()
         self.phonetic_label.setText("")
@@ -790,6 +952,7 @@ class TranslationPopup(QWidget):
         self.mode_switch_button.setVisible(in_place_switch)
         self.replace_button.setVisible(True)
         self.replace_button.setEnabled(False)
+        self.copy_button.setVisible(False)
         self.save_button.setVisible(True)
         self.save_button.setEnabled(False)
         self.save_button.setIcon(icon("copy", theme.CREAM, 17))
@@ -814,7 +977,13 @@ class TranslationPopup(QWidget):
             self._apply_settled_height(needed)
 
     def present_polished(
-        self, captured: CapturedSelection, result: PolishResult, *, instant_switch: bool = False
+        self,
+        captured: CapturedSelection,
+        result: PolishResult,
+        *,
+        instant_switch: bool = False,
+        polish_source: str = "",
+        polish_effective: str = "",
     ) -> None:
         self._burst_token += 1
         already_visible = self.isVisible() and not self._closing
@@ -822,7 +991,13 @@ class TranslationPopup(QWidget):
         self._mode = "polish"
         self._captured = captured
         self._polish_result = result
-        self._reset_session_polish_if_needed(result.source or captured.text)
+        self._pulse_delay.stop()
+        self._apply_reading_order(False)
+        self._apply_width("sentence")
+        inferred_effective = polish_effective or (
+            "cloud" if "cloud" in (result.provider or "").lower() else self._polish_effective
+        )
+        self._reset_session_polish_if_needed(result.source or captured.text, inferred_effective)
         self._polish_results[result.style] = result
         self._saved = False
         if already_visible:
@@ -840,7 +1015,11 @@ class TranslationPopup(QWidget):
         apply_text_density(self.source_label, source, captured.kind)
         self.style_bar.setVisible(True)
         self.engine_bar.setVisible(False)
-        self.provider_chip.setVisible(False)
+        inferred_effective = polish_effective or (
+            "cloud" if "cloud" in (result.provider or "").lower() else self._polish_effective
+        )
+        self._sync_polish_controls(polish_source or self._polish_source, inferred_effective)
+        self.provider_chip.setVisible(True)
         self.diff_toggle_chip.setVisible(True)
         self.style_pulse.setVisible(True)
         self.style_pulse.flash_done()
@@ -850,10 +1029,13 @@ class TranslationPopup(QWidget):
         self.kind_pill.setText(result.style_label)
         self.kind_pill.setVisible(True)
         self._apply_polish_result_text()
-        short_model = result.provider.split("/")[-1].split(":")[0] if result.provider else "本地模型"
+        fallback_model = "云端模型" if inferred_effective == "cloud" else "本地模型"
+        short_model = result.provider.split("/")[-1].split(":")[0] if result.provider else fallback_model
         self._set_status_style(error=False)
         cache_note = " · 已缓存" if instant_switch else ""
-        self.status_label.setText(f"{short_model}{cache_note} · Ctrl+Enter 复制")
+        status_text = f"{short_model}{cache_note}"
+        self.status_label.setText(status_text)
+        self.status_label.setToolTip(f"{status_text} · Ctrl+Enter 复制")
         self.retry_button.setVisible(False)
         self.engine_switch_button.setVisible(False)
         self.mode_switch_button.setIcon(icon("sparkle", theme.INK_SOFT, 16))
@@ -867,6 +1049,7 @@ class TranslationPopup(QWidget):
             if captured.editable
             else "尝试替换原文（若当前界面不可编辑会弹窗提醒）"
         )
+        self.copy_button.setVisible(False)
         self.save_button.setVisible(True)
         self.save_button.setEnabled(True)
         self.save_button.setIcon(icon("copy", theme.CREAM, 17))
@@ -907,6 +1090,8 @@ class TranslationPopup(QWidget):
         mode: str = "translate",
         engine_mode: str = "mymemory",
         allow_engine_switch: bool = True,
+        polish_source: str = "",
+        polish_effective: str = "",
     ) -> None:
         self._burst_token += 1
         self._closing = False
@@ -918,31 +1103,60 @@ class TranslationPopup(QWidget):
         self._set_passive(False)
         self.result_box.setMinimumHeight(0)
         self._set_result_loading(False)
+        self._pulse_delay.stop()
         self.style_pulse.stop()
-        self.style_pulse.setVisible(self._mode == "polish")
+        self.style_pulse.setVisible(True)
+        self._apply_reading_order(False)
+        self._apply_width("sentence")
         self.from_label.set_full_text("表达润色" if self._mode == "polish" else (captured.app_name or "屏幕取词"))
         self.source_label.setText(_clip(captured.text, 1200))
         apply_text_density(self.source_label, captured.text, captured.kind)
         is_tr_switch = self._mode == "translate" and bool(allow_engine_switch)
         self.style_bar.setVisible(self._mode == "polish")
-        self._sync_engine_controls(engine_mode)
-        self.engine_bar.setVisible(is_tr_switch)
-        self.provider_chip.setVisible(is_tr_switch)
+        if self._mode == "polish":
+            self._sync_polish_controls(
+                polish_source or self._polish_source,
+                polish_effective or self._polish_effective,
+            )
+            self.engine_bar.setVisible(False)
+            self.provider_chip.setVisible(True)
+        else:
+            self._sync_engine_controls(engine_mode)
+            self.engine_bar.setVisible(is_tr_switch)
+            self.provider_chip.setVisible(is_tr_switch)
+            self.kind_pill.setVisible(False)
         self.diff_toggle_chip.setVisible(False)
         self.phonetic_label.setVisible(False)
-        self.translation_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.translation_label.setText(message)
+        err_kind = classify_error(message, detail)
+        err_title = ERROR_TITLES.get(err_kind, ERROR_TITLES["service"])
+        self.translation_label.setTextFormat(Qt.TextFormat.RichText)
+        self.translation_label.setText(
+            f'<div style="color:{theme.DANGER}; font-weight:600; font-size:{theme.FONT_READING}px;">'
+            f"{html.escape(err_title)}</div>"
+            f'<div style="color:{theme.INK_SOFT}; font-size:{theme.FONT_SECONDARY}px; margin-top:4px;">'
+            f"{html.escape(message)}</div>"
+        )
         self.translation_label.setToolTip(detail or message)
         apply_text_density(self.translation_label, message, "sentence")
         self._set_status_style(error=True)
-        self.status_label.setText(
-            "检查本地大模型服务，或在设置中配置大模型接口"
-            if self._mode == "polish"
-            else ("点选上方标签可直接切换翻译源" if is_tr_switch else "可重新框选图片区域后再试")
-        )
+        if self._mode == "polish":
+            error_target = polish_effective or self._polish_effective
+            if "还没有填写" in message or "未填写" in message:
+                polish_hint = "请先到设置中完善接口地址、API Key 和模型名称"
+            elif error_target == "cloud":
+                polish_hint = "请检查云端 API Key、网络连接与账户额度，或点右上角切换本地模型"
+            else:
+                polish_hint = "请检查本地大模型服务，或点右上角切换云端模型"
+        elif err_kind == "offline" and captured.kind == "word":
+            polish_hint = "离线词典未收录，联网后重试或切换翻译源"
+        else:
+            polish_hint = "点选上方标签可直接切换翻译源" if is_tr_switch else "可重新框选图片区域后再试"
+        self.status_label.setText(polish_hint)
+        self.status_label.setToolTip(f"{polish_hint}\n{message}")
         self.retry_button.setVisible(True)
         self.engine_switch_button.setVisible(is_tr_switch)
         self.replace_button.setVisible(False)
+        self.copy_button.setVisible(self._mode != "polish")
         if self._mode == "polish":
             self.mode_switch_button.setIcon(icon("sparkle", theme.INK_SOFT, 16))
             self.mode_switch_button.setText("译文")
@@ -950,7 +1164,10 @@ class TranslationPopup(QWidget):
         else:
             self.mode_switch_button.setVisible(False)
         self.save_button.setVisible(False)
-        self._set_context("" if self._mode == "polish" else captured.context)
+        self._set_context(
+            "" if self._mode == "polish" else captured.context,
+            captured.text,
+        )
         self._sync_text_bounds()
         self._show_or_morph()
 
@@ -959,10 +1176,10 @@ class TranslationPopup(QWidget):
             return
         self._saved = True
         self.save_button.setEnabled(False)
-        self.save_button.setText("已收入生词本")
+        self.save_button.setText("已收藏")
         self._set_status_style(error=False)
         if is_new:
-            self.status_label.setText("已收入生词本 · 10 分钟后会再次遇见")
+            self.status_label.setText("已收藏 · 10 分钟后复习")
         else:
             self.status_label.setText(f"已在生词本 · 第 {lookup_count} 次遇见")
         self._schedule_save_burst()
@@ -980,7 +1197,7 @@ class TranslationPopup(QWidget):
             if self.layout():
                 self.layout().activate()
             center = self.save_button.mapTo(self, self.save_button.rect().center())
-            burst(self, center)
+            burst(self, center, count=12)
 
         running_anim = None
         for attr in ("_geo_anim", "_fade_group"):
@@ -996,9 +1213,38 @@ class TranslationPopup(QWidget):
         else:
             QTimer.singleShot(0, _emit_burst)
 
-    def _set_context(self, context: str) -> None:
-        text = _clip(context or "", 320)
+    def _set_context(self, context: str, selection: str = "") -> None:
+        raw = " ".join((context or "").split())
+        if not raw:
+            self.context_label.setText("")
+            self.context_label.setToolTip("")
+            self.context_box.setVisible(False)
+            return
+        limit = 320
+        if len(raw) <= limit:
+            text = raw
+        else:
+            sel = " ".join((selection or "").split())
+            idx = raw.find(sel) if sel else -1
+            if idx >= 0:
+                # Keep the selected sentence visible inside the preview instead of
+                # showing only the left-hand padding and clipping it off-screen.
+                lead = min(90, max(30, idx))
+                start = max(0, idx - lead)
+                if start > 0 and raw[start - 1] != " ":
+                    word_start = raw.find(" ", start, idx)
+                    start = word_start + 1 if word_start >= 0 else idx
+                end = min(len(raw), start + limit)
+                if end < len(raw) and raw[end] != " ":
+                    word_end = raw.rfind(" ", start, end)
+                    if word_end > idx + len(sel):
+                        end = word_end
+                text = ("…" if start > 0 else "") + raw[start:end].strip() + ("…" if end < len(raw) else "")
+            else:
+                cut = raw.rfind(" ", 0, limit - 1)
+                text = raw[: (cut if cut > limit // 2 else limit - 1)].rstrip() + "…"
         self.context_label.setText(text)
+        self.context_label.setToolTip(raw if len(raw) > len(text) else "")
         self.context_box.setVisible(bool(text))
 
     def _set_status_style(self, *, error: bool) -> None:
@@ -1058,7 +1304,7 @@ class TranslationPopup(QWidget):
     def _speak(self) -> None:
         if not self._captured:
             return
-        text = (self._result.source if self._result else self._captured.text) or ""
+        text = self._captured.text or (self._result.source if self._result else "")
         if text:
             self.speak_requested.emit(text, self._captured.language)
 
@@ -1087,6 +1333,8 @@ class TranslationPopup(QWidget):
         if not screen:
             return QRect(anchor.x() + 14, anchor.y() + 18, width, height)
         geo = screen.availableGeometry()
+        width = min(width, max(200, geo.width() - 8))
+        height = min(height, max(120, geo.height() - 8))
         x = anchor.x() + 14
         y = anchor.y() + 18
         if x + width > geo.right():
@@ -1128,7 +1376,7 @@ class TranslationPopup(QWidget):
             self._anchor_pos = QCursor.pos()
             rect = self._target_geometry(self._anchor_pos)
             self.setGeometry(rect)
-            fade_in_window(self, duration=150, slide=6)
+            fade_in_window(self, duration=theme.MOTION_BASE, slide=4)
             if not self._passive:
                 self.activateWindow()
                 self._start_outside_watch()
@@ -1156,7 +1404,7 @@ class TranslationPopup(QWidget):
             target_rect = QRect(x, y, width, height)
         self.setWindowOpacity(1.0)
         if animate_resize:
-            animate_window_geometry(self, target_rect, duration=135)
+            animate_window_geometry(self, target_rect, duration=theme.MOTION_BASE)
         else:
             stop_anim(self, "_geo_anim")
             if self.geometry() != target_rect:
@@ -1178,13 +1426,14 @@ class TranslationPopup(QWidget):
                     return
                 self._finish_hide()
 
-            fade_out_window(self, duration=95, on_finished=_finish)
+            fade_out_window(self, duration=theme.MOTION_FAST, on_finished=_finish)
             return
         self._finish_hide()
 
     def _finish_hide(self) -> None:
         self._burst_token += 1
         self._outside_timer.stop()
+        self._pulse_delay.stop()
         self.style_pulse.stop()
         self.source_label.setMinimumHeight(0)
         self.translation_label.setMinimumHeight(0)
@@ -1206,13 +1455,14 @@ class TranslationPopup(QWidget):
         self._engine_mode = "mymemory"
         self._polish_result = None
         self._polish_results.clear()
-        self._polish_source_key = ""
+        self._polish_source_key = ()
         self._show_polish_diff = True
         self.engine_bar.setVisible(False)
         self.provider_chip.setVisible(False)
         self.diff_toggle_chip.blockSignals(True)
         self.diff_toggle_chip.setChecked(True)
         self.diff_toggle_chip.blockSignals(False)
+        self.translation_label.setText("")
         self.translation_label.setTextFormat(Qt.TextFormat.PlainText)
         self.pin_button.blockSignals(True)
         self.pin_button.setChecked(False)
@@ -1326,16 +1576,16 @@ class ReviewPopup(QWidget):
         self._rating_anim: QAbstractAnimation | None = None
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 14, 18, 20)
+        outer.setContentsMargins(theme.SPACE_M, theme.SPACE_S, theme.SPACE_M, theme.SPACE_M + 2)
         self._card = QFrame()
         self._card.setObjectName("ReviewCard")
         outer.addWidget(self._card)
         layout = QVBoxLayout(self._card)
-        layout.setContentsMargins(20, 14, 20, 18)
-        layout.setSpacing(10)
+        layout.setContentsMargins(theme.SPACE_L, theme.SPACE_M, theme.SPACE_L, theme.SPACE_M + 2)
+        layout.setSpacing(theme.SPACE_S)
 
         header = QHBoxLayout()
-        header.setSpacing(5)
+        header.setSpacing(6)
         brand = QLabel()
         brand.setPixmap(logo_pixmap(18))
         header.addWidget(brand)
@@ -1346,6 +1596,7 @@ class ReviewPopup(QWidget):
         self.counter_label = QLabel("1 / 5")
         self.counter_label.setObjectName("Faint")
         header.addWidget(self.counter_label)
+        header.addSpacing(theme.SPACE_S)
         self.clear_all_button = make_button("收起全部", "link")
         self.clear_all_button.setToolTip("收起桌面上所有落词")
         self.clear_all_button.clicked.connect(self.dismiss_all_requested)
@@ -1391,7 +1642,7 @@ class ReviewPopup(QWidget):
         hint = QLabel("先在心里回想它的意思，再翻面。")
         hint.setObjectName("ReviewHint")
         question_layout.addWidget(hint)
-        reveal = make_button("显示释义", "soft", icon_name="eye")
+        reveal = make_button("显示释义", "primary", icon_name="eye")
         reveal.clicked.connect(self.reveal)
         question_layout.addWidget(reveal, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.question_box)
@@ -1409,29 +1660,27 @@ class ReviewPopup(QWidget):
         self.source_meta.setObjectName("Faint")
         answer_layout.addWidget(self.source_meta)
         answer_layout.addSpacing(2)
-        question = QLabel("刚才想起来了吗？（快捷键 1 / 2 / 3）")
+        question = QLabel("刚才想起来了吗？")
         question.setObjectName("ReviewHint")
         answer_layout.addWidget(question)
         rating_row = QHBoxLayout()
-        rating_row.setSpacing(7)
+        rating_row.setSpacing(theme.SPACE_S)
         self.forgot_button = make_button("忘了  1", "danger")
         self.forgot_button.clicked.connect(lambda _checked=False: self._rate("forgot"))
         self.fuzzy_button = make_button("模糊  2", "ghost")
         self.fuzzy_button.clicked.connect(lambda _checked=False: self._rate("fuzzy"))
         self.know_button = make_button("认识  3", "primary")
         self.know_button.clicked.connect(lambda _checked=False: self._rate("know"))
-        for button in (self.forgot_button, self.fuzzy_button):
+        for button in (self.forgot_button, self.fuzzy_button, self.know_button):
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             rating_row.addWidget(button, 1)
-        self.know_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        rating_row.addWidget(self.know_button, 2)
         answer_layout.addLayout(rating_row)
         self.answer_box.setVisible(False)
         layout.addWidget(self.answer_box)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
-        _paint_card_shadow(painter, self._card, 18.0)
+        _paint_card_shadow(painter, self._card, float(theme.RADIUS_L))
         painter.end()
 
     def set_entry(self, entry: dict[str, Any], index: int, total: int) -> None:
@@ -1441,7 +1690,7 @@ class ReviewPopup(QWidget):
         shown_step = min(self._total, max(1, index + 1))
         self.counter_label.setText(f"{shown_step} / {self._total}")
         self.progress.setRange(0, self._total)
-        self.progress.setValue(min(self._total, max(0, index)))
+        self.progress.setValue(shown_step)
         word_text = str(entry.get("text", ""))
         kind_text = str(entry.get("kind") or "")
         self.word_label.setText(word_text)
@@ -1453,7 +1702,17 @@ class ReviewPopup(QWidget):
         self.context_label.setText(context)
         self.context_box.setVisible(bool(context))
         tr_text = str(entry.get("translation", ""))
-        self.translation_label.setText(tr_text)
+        senses_html: str | None = None
+        if kind_text in {"word", "phrase"}:
+            senses = parse_word_senses(tr_text)
+            if has_pos(senses):
+                senses_html = render_senses_html(senses, theme.MUTED, theme.INK)
+        if senses_html:
+            self.translation_label.setTextFormat(Qt.TextFormat.RichText)
+            self.translation_label.setText(senses_html)
+        else:
+            self.translation_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.translation_label.setText(tr_text)
         apply_text_density(self.translation_label, tr_text, kind_text)
         meta_bits = []
         if entry.get("latest_source_app"):
@@ -1495,7 +1754,7 @@ class ReviewPopup(QWidget):
         x = geo.right() - self.width() - 30
         y = geo.top() + max(40, int(geo.height() * 0.26))
         self.move(x, y)
-        fade_in_window(self, duration=170, slide=8)
+        fade_in_window(self, duration=theme.MOTION_BASE, slide=6)
 
     def show_at_bubble(self, anchor: QPoint, bubble_rect: QRect | None = None) -> None:
         """Place the revealed answer card beside a word bubble without overlapping it."""
@@ -1542,7 +1801,7 @@ class ReviewPopup(QWidget):
             animate_window_geometry(self, target, duration=160)
         else:
             self.setGeometry(target)
-            fade_in_window(self, duration=165, slide=8)
+            fade_in_window(self, duration=theme.MOTION_BASE, slide=6)
         self.raise_()
         self.activateWindow()
 
@@ -1664,11 +1923,17 @@ class ReviewBubble(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
-        _paint_card_shadow(painter, self.card, 14.0, layers=5)
+        _paint_card_shadow(painter, self.card, float(theme.RADIUS_L), layers=4)
         painter.end()
 
-    def start_fall(self, start: QPoint, target: QPoint, duration: int = 1700) -> None:
+    def start_fall(self, start: QPoint, target: QPoint, duration: int = 520) -> None:
         self.stop_anim()
+        if reduced_motion():
+            self.move(target)
+            self.setWindowOpacity(1.0)
+            self.show()
+            self.raise_()
+            return
         self.move(start)
         self.setWindowOpacity(0.0)
         self.show()
@@ -1681,7 +1946,7 @@ class ReviewBubble(QWidget):
         opacity = QPropertyAnimation(self, b"windowOpacity", self)
         opacity.setStartValue(0.0)
         opacity.setEndValue(1.0)
-        opacity.setDuration(min(420, duration))
+        opacity.setDuration(min(260, duration))
         group = QParallelAnimationGroup(self)
         group.addAnimation(position)
         group.addAnimation(opacity)
@@ -1915,7 +2180,7 @@ class ReviewRain(QObject):
         bubble.adjustSize()
         width, height = bubble.width(), bubble.height()
         start, target = self._pick_corner_slot(geo, width, height, slot_index)
-        bubble.start_fall(start, target, duration=random.randint(920, 1280))
+        bubble.start_fall(start, target, duration=random.randint(420, 620))
 
 
 class FloatingOrb(QWidget):
@@ -1928,6 +2193,7 @@ class FloatingOrb(QWidget):
     polish_requested = Signal()
     ocr_requested = Signal()
     hide_requested = Signal()
+    pause_hotkeys_toggled = Signal(bool)
     moved = Signal(int, int)
 
     def __init__(self, parent: QWidget | None = None):
@@ -1945,6 +2211,7 @@ class FloatingOrb(QWidget):
         self._moved = False
         self._due = 0
         self._rain_active = False
+        self._hotkeys_paused = False
 
     def set_due_count(self, count: int) -> None:
         self._due = max(0, int(count))
@@ -1952,6 +2219,9 @@ class FloatingOrb(QWidget):
 
     def set_rain_active(self, active: bool) -> None:
         self._rain_active = bool(active)
+
+    def set_hotkeys_paused(self, paused: bool) -> None:
+        self._hotkeys_paused = bool(paused)
 
     def move_to(self, x: int, y: int) -> None:
         screen = QGuiApplication.screenAt(QPoint(x + 34, y + 34)) or QGuiApplication.primaryScreen()
@@ -1964,29 +2234,33 @@ class FloatingOrb(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        center = QRectF(8, 7, 52, 52)
-        for i in range(7, 0, -1):
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        circle = QRectF(10, 9, 48, 48)
+        for i in range(4, 0, -1):
+            alpha = max(2, int(14 * ((5 - i) / 4) ** 1.6))
+            spread = i * 1.1
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(32, 49, 41, 4 + i))
-            painter.drawEllipse(center.adjusted(-i * 0.5, -i * 0.5 + 2, i * 0.5, i * 0.5 + 2))
-        painter.setPen(QPen(QColor(theme.ACCENT if self._hover else theme.LINE), 1.1))
+            painter.setBrush(QColor(24, 38, 30, alpha))
+            painter.drawEllipse(circle.adjusted(-spread, -spread + i * 0.6, spread, spread + i * 0.6))
+        painter.setPen(QPen(QColor(theme.MOSS if self._hover else theme.LINE), 1.0))
         painter.setBrush(QColor("#FFFDF8" if self._hover else theme.SURFACE))
-        painter.drawEllipse(center)
+        painter.drawEllipse(circle)
 
-        logo = logo_pixmap(38)
-        painter.drawPixmap(15, 14, logo)
+        logo = logo_pixmap(30)
+        painter.drawPixmap(19, 18, logo)
 
         if self._due > 0:
-            badge_center = QRectF(44, 43, 20, 20)
-            painter.setPen(QPen(QColor(theme.SURFACE), 2.2))
-            painter.setBrush(QColor(theme.ACCENT))
-            painter.drawEllipse(badge_center)
+            badge_rect = QRectF(44, 41, 18, 18)
+            painter.setPen(QPen(QColor(theme.SURFACE), 1.5))
+            painter.setBrush(QColor(theme.MOSS))
+            painter.drawEllipse(badge_rect)
             painter.setPen(QColor(theme.CREAM))
-            font = QFont(theme.FONT_SANS, 8)
+            font = QFont(theme.FONT_SANS)
+            font.setPixelSize(10)
             font.setBold(True)
             painter.setFont(font)
             text = "9+" if self._due > 9 else str(self._due)
-            painter.drawText(badge_center, Qt.AlignmentFlag.AlignCenter, text)
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, text)
         painter.end()
 
     def enterEvent(self, event) -> None:  # noqa: N802
@@ -2054,6 +2328,9 @@ class FloatingOrb(QWidget):
         if self._rain_active:
             stop_rain = menu.addAction(icon("close", theme.INK_SOFT, 16), "收起桌面落词")
         menu.addSeparator()
+        pause_action = menu.addAction("暂停全局快捷键")
+        pause_action.setCheckable(True)
+        pause_action.setChecked(self._hotkeys_paused)
         open_action = menu.addAction(icon("home", theme.INK_SOFT, 16), "打开拾词")
         hide_action = menu.addAction(icon("close", theme.INK_SOFT, 16), "隐藏悬浮球")
         chosen = menu.exec(event.globalPos())
@@ -2069,6 +2346,9 @@ class FloatingOrb(QWidget):
             self.ui_review_requested.emit()
         elif stop_rain is not None and chosen == stop_rain:
             self.stop_rain_requested.emit()
+        elif chosen == pause_action:
+            self._hotkeys_paused = bool(pause_action.isChecked())
+            self.pause_hotkeys_toggled.emit(self._hotkeys_paused)
         elif chosen == open_action:
             self.open_requested.emit()
         elif chosen == hide_action:

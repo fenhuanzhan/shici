@@ -99,7 +99,7 @@ class NavIndicator(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(theme.CREAM))
-        painter.drawRoundedRect(QRectF(self.rect()), 11.0, 11.0)
+        painter.drawRoundedRect(QRectF(self.rect()), float(theme.RADIUS_M), float(theme.RADIUS_M))
         painter.end()
 
 
@@ -111,12 +111,42 @@ class NavButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setIconSize(QSize(18, 18))
         self._icon_name = icon_name
+        self._badge = QLabel(self)
+        self._badge.setObjectName("NavBadge")
+        self._badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._badge.hide()
         self.toggled.connect(self._update_icon)
         self._update_icon(False)
 
     def _update_icon(self, checked: bool) -> None:
         color = theme.INK if checked else "#B9C4BA"
         self.setIcon(icon(self._icon_name, color, 18))
+        self._badge.setProperty("active", "true" if checked else "false")
+        self._badge.style().unpolish(self._badge)
+        self._badge.style().polish(self._badge)
+
+    def set_badge(self, count: int) -> None:
+        value = max(0, int(count))
+        if value <= 0:
+            self._badge.hide()
+            return
+        self._badge.setText("99+" if value > 99 else str(value))
+        self._badge.adjustSize()
+        self._place_badge()
+        self._badge.show()
+
+    def _place_badge(self) -> None:
+        bw = max(22, self._badge.sizeHint().width())
+        bh = max(18, self._badge.sizeHint().height())
+        x = max(0, self.width() - bw - theme.SPACE_S)
+        y = max(0, (self.height() - bh) // 2)
+        self._badge.setGeometry(x, y, bw, bh)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if not self._badge.isHidden():
+            self._place_badge()
 
 
 class TitleBar(QFrame):
@@ -125,13 +155,14 @@ class TitleBar(QFrame):
     def __init__(self, hint: str, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("TitleBar")
-        self.setFixedHeight(46)
+        self.setFixedHeight(38)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(26, 0, 12, 0)
+        layout.setContentsMargins(24, 0, 12, 0)
         layout.setSpacing(8)
 
-        self.hint = QLabel(hint)
+        self.hint = QLabel("")
         self.hint.setObjectName("TitleHint")
+        self.hint.setVisible(False)
         layout.addWidget(self.hint)
         layout.addStretch(1)
 
@@ -180,7 +211,7 @@ class Sidebar(QFrame):
         wordmark.setSpacing(0)
         name = QLabel(APP_NAME)
         name.setObjectName("BrandName")
-        sub = QLabel("SHICI · READING COMPANION")
+        sub = QLabel("READING COMPANION")
         sub.setObjectName("BrandSub")
         wordmark.addWidget(name)
         wordmark.addWidget(sub)
@@ -212,16 +243,16 @@ class Sidebar(QFrame):
         hint = QFrame()
         hint.setObjectName("SidebarHint")
         hint_layout = QVBoxLayout(hint)
-        hint_layout.setContentsMargins(13, 11, 13, 11)
-        hint_layout.setSpacing(3)
-        self.hint_title = QLabel("划词翻译")
+        hint_layout.setContentsMargins(12, 10, 12, 10)
+        hint_layout.setSpacing(6)
+        self.hint_title = QLabel("快捷键")
         self.hint_title.setObjectName("SidebarHintTitle")
         hint_layout.addWidget(self.hint_title)
-        self.hint_text = QLabel("选词翻译/润色 · 截图 OCR")
+        self.hint_text = QLabel("划词即查 · 随时呼出")
         self.hint_text.setObjectName("SidebarHintText")
         self.hint_text.setWordWrap(True)
         hint_layout.addWidget(self.hint_text)
-        self.shortcut_caps = QLabel("Alt + Q  ·  Alt + E  ·  Alt + O")
+        self.shortcut_caps = QLabel("翻译  Alt + Q\n润色  Alt + E\nOCR  Alt + O")
         self.shortcut_caps.setObjectName("KeyCap")
         self.shortcut_caps.setWordWrap(True)
         self.shortcut_caps.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -252,7 +283,7 @@ class Sidebar(QFrame):
         if target.isEmpty():
             return
         stop_anim(self, "_indicator_anim")
-        d = dur(Motion.SLOW) if animate else 0
+        d = dur(Motion.BASE) if animate else 0
         if d == 0 or not self.isVisible() or self.indicator.geometry().isEmpty():
             self.indicator.setGeometry(target)
             self.indicator.show()
@@ -295,12 +326,18 @@ class Sidebar(QFrame):
         QTimer.singleShot(0, self._snap_indicator)
 
     def set_shortcuts(self, translate: str, ocr: str, polish: str = "Alt+E") -> None:
-        t_text = format_hotkey(translate, spaced=True)
-        p_text = format_hotkey(polish, spaced=True)
-        o_text = format_hotkey(ocr, spaced=True)
-        self.shortcut_caps.setText(f"{t_text}  ·  {p_text}  ·  {o_text}")
+        def _lbl(seq: str) -> str:
+            text = format_hotkey(seq, spaced=True)
+            return text if text else "已停用"
+
+        t_text = _lbl(translate)
+        p_text = _lbl(polish)
+        o_text = _lbl(ocr)
+        self.shortcut_caps.setText(f"翻译  {t_text}\n润色  {p_text}\nOCR  {o_text}")
         self.shortcut_caps.setToolTip(
-            f"翻译：{format_hotkey(translate)}    润色：{format_hotkey(polish)}    截图 OCR：{format_hotkey(ocr)}"
+            f"翻译：{format_hotkey(translate) or '已停用'}    "
+            f"润色：{format_hotkey(polish) or '已停用'}    "
+            f"截图 OCR：{format_hotkey(ocr) or '已停用'}"
         )
 
 
@@ -377,7 +414,7 @@ class MainWindow(QMainWindow):
         for page in (self.dashboard, self.library, self.review, self.settings):
             self.stack.addWidget(page)
         set_reduced_motion(db.get_bool("reduce_motion", False))
-        self.particles = AmbientParticles(self.stack, count=54)
+        self.particles = AmbientParticles(self.stack, count=12)
         self.particles.setGeometry(self.stack.rect())
         self.particles.set_enabled(not reduced_motion())
         self.particles.raise_()
@@ -486,7 +523,8 @@ class MainWindow(QMainWindow):
             return
         stats = self.db.stats()
         due = int(stats.get("due", 0))
-        self.sidebar.review_button.setText(f"温故  {due}" if due else "温故")
+        self.sidebar.review_button.setText("温故")
+        self.sidebar.review_button.set_badge(due)
         if not self.isVisible() or self.isMinimized():
             self._dirty_pages.update(("today", "library", "review"))
             return

@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>拾词（Shici）全量界面改版前后对比（P0 / P1 / P2）</title>
+<style>
+  :root {
+    --paper: #F2EBDD;
+    --surface: #FAF5EA;
+    --surface-alt: #EDE4D4;
+    --line: #D8CDBA;
+    --ink: #132019;
+    --ink-soft: #26362D;
+    --muted: #525C53;
+    --moss: #365543;
+    --moss-soft: #DDE5DB;
+    --cream: #F8F2E4;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    line-height: 1.55;
+    padding: 24px 32px 48px;
+  }
+  header {
+    max-width: 1280px;
+    margin: 0 auto 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  h1 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+  }
+  .subtitle {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--surface-alt);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 3px;
+    gap: 4px;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 6px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .seg button:hover { color: var(--ink); }
+  .seg button.active {
+    background: var(--ink);
+    color: var(--cream);
+  }
+  .seg.hidden { display: none; }
+  .summary {
+    max-width: 1280px;
+    margin: 0 auto 20px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 16px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { margin-top: 4px; font-size: 17px; font-weight: 700; color: var(--ink); }
+  .kpi-val.good { color: var(--moss); }
+  main {
+    max-width: 1280px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .case {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px;
+  }
+  .case-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  .case-title { font-size: 15px; font-weight: 700; margin: 0; }
+  .case-note { font-size: 13px; color: var(--muted); margin: 0; }
+  .pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 960px) {
+    .pair { grid-template-columns: 1fr; }
+  }
+  .col {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+  .badge {
+    align-self: flex-start;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 8px;
+  }
+  .badge.before { background: var(--surface-alt); color: var(--muted); }
+  .badge.after { background: var(--moss-soft); color: var(--moss); }
+  .col img {
+    max-width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 4px;
+  }
+  footer {
+    max-width: 1280px;
+    margin: 28px auto 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>拾词（Shici）全量界面改版对比</h1>
+    <p class="subtitle">暖纸墨绿 · 克制层级 · 统一圆角 8/10/12 · 动效 ≤ 200ms · 覆盖 P0 / P1 / P2</p>
+  </div>
+  <div class="controls">
+    <div class="seg" id="phase-switch" role="tablist" aria-label="改版阶段">
+      <button class="active" data-phase="p0">P0 翻译浮窗</button>
+      <button data-phase="p1">P1 生词本与温故</button>
+      <button data-phase="p2">P2 主窗口与设置</button>
+    </div>
+    <div class="seg" id="scale-switch" role="group" aria-label="DPI 缩放比例">
+      <button class="active" data-scale="1">100%</button>
+      <button data-scale="1.25">125%</button>
+      <button data-scale="1.5">150%</button>
+    </div>
+  </div>
+</header>
+
+<section class="summary">
+  <div class="kpi">
+    <div class="kpi-label">设计规范收敛</div>
+    <div class="kpi-val">字号 ≥ 12px · 圆角 8/10/12px</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">动效与装饰</div>
+    <div class="kpi-val">≤ 200ms · 粒子 54→12（去光晕）</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">高 DPI 与多屏边界</div>
+    <div class="kpi-val good">100/125/150% · edge_ok = true</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">P0 / P1 / P2 全量回归</div>
+    <div class="kpi-val good">全部通过（无新增失败）</div>
+  </div>
+</section>
+
+<main id="cases"></main>
+
+<footer>
+  本页面为纯本地单文件 HTML（零外部资源依赖）。P0 支持切换 100% / 125% / 150% 缩放截图；P1 与 P2 展示主窗口与桌面浮窗实拍图。
+</footer>
+
+<script>
+const P0_ITEMS = [
+  { key: "word_youdao", title: "1. 单词 · 有道词典", note: "宽 564→440；去除译文内框与冗余标签；合并重复词性；音标改为灰绿；操作统一归底栏。" },
+  { key: "word_multi_pos", title: "2. 单词 · 多词性（ECDICT）", note: "保留换行并用表格对齐 n. / v. / adj. 三行释义；来源精简为「ECDICT 离线词典 · 离线」。" },
+  { key: "word_offline", title: "3. 单词 · 离线词典（FreeDict）", note: "无词性释义保持纯文本；去掉重复提示噪声。" },
+  { key: "word_loading", title: "4. 单词 · 加载中", note: "2px 细线延迟 150ms 后才启动进度动画，本地秒出零闪烁。" },
+  { key: "phrase", title: "5. 短语", note: "440px 紧凑宽度与清晰字重层级，左侧来源无截断。" },
+  { key: "long_paragraph", title: "6. 长句 / 学术段落", note: "自动切换为「译文优先」；原文降至底部，精确锁住 3 行且 125%/150% 不切字尾。" },
+  { key: "ocr", title: "7. OCR 识别翻译", note: "保持锚点稳定；译文优先便于直读识别结果。" },
+  { key: "error_offline", title: "8. 错误 · 网络不可用", note: "按错误类型展示醒目红字标题 + 原因详情；保留快捷切换条与重试。" },
+  { key: "error_local", title: "9. 错误 · 本地模型未响应", note: "自动归类本地服务错误，提供「用词典」与重试兜底。" },
+  { key: "saved", title: "10. 已收藏状态", note: "主按钮精简为「已收藏」并禁用；粒子从 24 颗减至 12 颗。" },
+  { key: "polish", title: "11. 表达润色结果", note: "隐藏重复复制图标，精简底栏状态文字防截断。" },
+  { key: "main_06", title: "12. 常规浮窗采样（06_translation_popup.png）", note: "来自 capture_floating.py，验证独立入口一致性。", fixed: true }
+];
+
+const P1_ITEMS = [
+  { file: "02_library.png", title: "1. 生词本", note: "排序下拉新增矢量箭头；列表徽章统一「单词/短语/句子」；详情区柔和语境盒、两行元数据与危险操作分隔。" },
+  { file: "03_review_idle.png", title: "2. 温故 · 空闲页", note: "说明每组上限（共 6 个待温故）；预览按词边界截断；落词按钮降为次按钮；说明卡片改回浅色。" },
+  { file: "04_review_active.png", title: "3. 温故 · 翻卡页", note: "墨绿进度条第 1 题可见；消除 240px+ 空白；评分按钮等宽；右侧统计数值清晰。" },
+  { file: "07_review_popup.png", title: "4. 桌面温故浮窗（正面）", note: "4 层柔影与 12px 圆角；墨绿进度条可见；顶栏拉出间距；「显示释义」为主按钮。" },
+  { file: "08_review_popup_revealed.png", title: "5. 桌面温故浮窗（背面）", note: "删除与按钮重复的「快捷键 1/2/3」文案；忘了/模糊/认识 3 个按钮严格等宽。" },
+  { file: "09_orb.png", title: "6. 桌面悬浮球", note: "30px 居中图标消除月牙间隙；18px 墨绿角标不再遮挡图标边角。" }
+];
+
+const P2_ITEMS = [
+  { file: "01_today.png", title: "1. 主窗口壳与今日页", note: "标题栏收紧且去重；侧栏温故独立角标与 3 行快捷键；粒子减为 12 颗去光晕；中文 KPI；7 日圆角柱状图；墨绿主按钮。" },
+  { file: "05_settings.png", title: "2. 设置页（顶部）", note: "重排为 5 个功能分区并合并离线词典到「翻译源」；全部下拉带矢量箭头；底部 22px 暖纸渐隐遮罩。" },
+  { file: "05_settings_bottom.png", title: "3. 设置页（底部）", note: "步进框带上下矢量箭头；路径弱化为 %APPDATA%\\Shici；危险操作区独立分隔。" }
+];
+
+let currentPhase = "p0";
+let currentScale = "1";
+const container = document.getElementById("cases");
+const scaleSwitch = document.getElementById("scale-switch");
+
+function render() {
+  container.innerHTML = "";
+  scaleSwitch.classList.toggle("hidden", currentPhase !== "p0");
+  const list = currentPhase === "p0" ? P0_ITEMS : (currentPhase === "p1" ? P1_ITEMS : P2_ITEMS);
+
+  for (const item of list) {
+    let beforeSrc, afterSrc, labelSuffix = "";
+    if (currentPhase === "p0") {
+      beforeSrc = item.fixed ? "before/main/06_translation_popup.png" : `before/${currentScale}/${item.key}.png`;
+      afterSrc = item.fixed ? "after/main/06_translation_popup.png" : `after/${currentScale}/${item.key}.png`;
+      labelSuffix = item.fixed ? "" : ` · ${Math.round(Number(currentScale) * 100)}%`;
+    } else {
+      beforeSrc = `before/main/${item.file}`;
+      afterSrc = `after/main/${item.file}`;
+    }
+    const sec = document.createElement("section");
+    sec.className = "case";
+    sec.innerHTML = `
+      <div class="case-head">
+        <h2 class="case-title">${item.title}</h2>
+        <p class="case-note">${item.note}</p>
+      </div>
+      <div class="pair">
+        <div class="col">
+          <span class="badge before">改版前${labelSuffix}</span>
+          <img src="${beforeSrc}" alt="${item.title} 改版前">
+        </div>
+        <div class="col">
+          <span class="badge after">改版后${labelSuffix}</span>
+          <img src="${afterSrc}" alt="${item.title} 改版后">
+        </div>
+      </div>
+    `;
+    container.appendChild(sec);
+  }
+}
+
+document.querySelectorAll("#phase-switch button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#phase-switch button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    currentPhase = btn.dataset.phase;
+    render();
+  });
+});
+
+document.querySelectorAll("#scale-switch button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#scale-switch button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    currentScale = btn.dataset.scale;
+    render();
+  });
+});
+
+render();
+</script>
+</body>
+</html>

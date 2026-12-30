@@ -70,6 +70,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "hotkey": "Alt+Q",
     "polish_hotkey": "Alt+E",
     "ocr_hotkey": "Alt+O",
+    "hotkey_excluded_apps": "",
+    "hotkeys_paused": "0",
     "polish_style": "fluent",
     "offline_dict": "1",
     "offline_dict_path": "",
@@ -92,6 +94,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "openai_api_key": "",
     "openai_model": "deepseek-chat",
     "polish_provider": "auto",
+    "polish_provider_explicit": "0",
     "polish_protect_markup": "1",
     "polish_custom_prompt": "",
     "deepl_api_key": "",
@@ -100,6 +103,31 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "window_geometry": "",
     "first_run_done": "0",
 }
+
+
+_POLISH_PIN_VALUES = {"local", "cloud"}
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off"}
+
+
+def polish_provider_is_explicit(db, value: str | None = None) -> bool:
+    """Whether the stored polish provider is a user-pinned choice.
+
+    Databases created before the explicit-pin marker existed have no
+    ``polish_provider_explicit`` row.  In that case a non-auto value is treated
+    as a real choice for backwards compatibility; the migration writes an
+    explicit ``0`` for the old implicit local default.
+    """
+    source = (
+        value if value is not None else (db.get_setting("polish_provider", "auto") or "auto")
+    )
+    source = str(source).strip().lower()
+    if source not in _POLISH_PIN_VALUES:
+        return False
+    raw = str(db.get_setting("polish_provider_explicit", "") or "").strip().lower()
+    if not raw:
+        return True
+    return raw in _TRUE_VALUES
 
 
 def utc_now() -> datetime:
@@ -186,6 +214,66 @@ class Database:
                 "INSERT INTO meta(key, value) VALUES ('auto_select_default_off_v1', '1')"
             )
 
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key = 'polish_follow_cloud_v1'"
+        ).fetchone()
+        if row is None:
+            # Older builds pinned polish to local even after cloud translation
+            # was enabled. Move that legacy pairing to auto once; users can
+            # still explicitly pin polish to local or cloud afterwards.
+            provider = self.conn.execute(
+                "SELECT value FROM settings WHERE key = 'provider'"
+            ).fetchone()
+            polish = self.conn.execute(
+                "SELECT value FROM settings WHERE key = 'polish_provider'"
+            ).fetchone()
+            if (
+                provider is not None
+                and polish is not None
+                and str(provider["value"]) == "openai"
+                and str(polish["value"]) == "local"
+            ):
+                self.conn.execute(
+                    "UPDATE settings SET value = 'auto' WHERE key = 'polish_provider'"
+                )
+                self.conn.execute(
+                    "INSERT INTO settings(key, value) VALUES ('polish_provider_explicit', '0') "
+                    "ON CONFLICT(key) DO UPDATE SET value = '0'"
+                )
+            self.conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('polish_follow_cloud_v1', '1')"
+            )
+
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key = 'polish_provider_explicit_v1'"
+        ).fetchone()
+        if row is None:
+            # Older builds stored "local" as the default without recording
+            # whether the user had pinned it.  Treat that legacy local value as
+            # auto-follow (it still resolves to local while the translation
+            # source is local, but follows cloud once the user switches).  Old
+            # "cloud" values were never defaults, so keep them pinned.
+            polish = self.conn.execute(
+                "SELECT value FROM settings WHERE key = 'polish_provider'"
+            ).fetchone()
+            polish_value = str(polish["value"]).strip().lower() if polish is not None else "auto"
+            if polish_value == "cloud":
+                explicit_value = "1"
+            else:
+                explicit_value = "0"
+                if polish_value == "local":
+                    self.conn.execute(
+                        "UPDATE settings SET value = 'auto' WHERE key = 'polish_provider'"
+                    )
+            self.conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('polish_provider_explicit', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (explicit_value,),
+            )
+            self.conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('polish_provider_explicit_v1', '1')"
+            )
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -207,6 +295,30 @@ class Database:
         if isinstance(value, bool):
             value = "1" if value else "0"
         with self._lock:
+            if key == "polish_provider":
+                normalized = str(value).strip().lower()
+                if normalized not in {"auto", "local", "cloud"}:
+                    normalized = "auto"
+                value = normalized
+                explicit_value = "1" if normalized in _POLISH_PIN_VALUES else "0"
+                self.conn.execute(
+                    "INSERT INTO settings(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, value),
+                )
+                self.conn.execute(
+                    "INSERT INTO settings(key, value) VALUES ('polish_provider_explicit', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (explicit_value,),
+                )
+                self.conn.commit()
+                return
+            if key == "polish_provider_explicit":
+                raw = str(value).strip().lower()
+                if raw in _TRUE_VALUES:
+                    value = "1"
+                elif raw in _FALSE_VALUES:
+                    value = "0"
             self.conn.execute(
                 "INSERT INTO settings(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",

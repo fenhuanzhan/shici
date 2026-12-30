@@ -1121,6 +1121,7 @@ def test_cache_layout_cloud_formats_and_local_dict(app: QApplication) -> None:
     controller._current_captured = cap
     controller.popup.present_result(cap, long_tr, engine_mode="mymemory")
     pump(120)
+    src_top = controller.popup.source_scroll.mapTo(controller.popup, QPoint(0, 0)).y()
     src_bottom = controller.popup.source_scroll.mapTo(
         controller.popup, QPoint(0, controller.popup.source_scroll.height())
     ).y()
@@ -1129,8 +1130,12 @@ def test_cache_layout_cloud_formats_and_local_dict(app: QApplication) -> None:
         controller.popup, QPoint(0, controller.popup.result_box.height())
     ).y()
     btn_top = controller.popup.save_button.mapTo(controller.popup, QPoint(0, 0)).y()
-    assert src_bottom < res_top
-    assert res_bottom < btn_top
+    if controller.popup._translation_first:
+        assert res_bottom < src_top
+        assert src_bottom < btn_top
+    else:
+        assert src_bottom < res_top
+        assert res_bottom < btn_top
     assert controller.popup.translation_label.height() >= 40
     assert controller.popup.engine_switch_button.text() == "本地模型"
 

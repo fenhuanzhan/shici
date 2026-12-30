@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractAnimation, QParallelAnimationGroup, QPoint, QPropertyAnimation, Qt
-from PySide6.QtGui import QColor, QMouseEvent
+from PySide6.QtCore import QAbstractAnimation, QParallelAnimationGroup, QPoint, QPropertyAnimation, QRectF, Qt
+from PySide6.QtGui import QColor, QMouseEvent, QPainter
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QVBoxLayout,
@@ -43,31 +42,25 @@ class _DialogBase(QDialog):
         self._exit_anim: QAbstractAnimation | None = None
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 18, 18, 18)
+        outer.setContentsMargins(14, 12, 14, 16)
         self.card = QFrame()
         self.card.setObjectName("DialogCard")
         self.card.setFixedWidth(430)
         outer.addWidget(self.card)
 
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(34)
-        shadow.setOffset(0, 12)
-        shadow.setColor(QColor(24, 34, 28, 48))
-        self.card.setGraphicsEffect(shadow)
-
         body = QVBoxLayout(self.card)
-        body.setContentsMargins(24, 22, 24, 20)
-        body.setSpacing(14)
+        body.setContentsMargins(20, 18, 20, 18)
+        body.setSpacing(theme.SPACE_M)
 
         heading = QHBoxLayout()
-        heading.setSpacing(12)
+        heading.setSpacing(theme.SPACE_M)
         icon_frame = QFrame()
         icon_frame.setObjectName("DialogIconDanger" if danger else "DialogIcon")
-        icon_frame.setFixedSize(42, 42)
+        icon_frame.setFixedSize(40, 40)
         icon_layout = QVBoxLayout(icon_frame)
-        icon_layout.setContentsMargins(10, 10, 10, 10)
+        icon_layout.setContentsMargins(9, 9, 9, 9)
         mark = QLabel()
-        mark.setPixmap(icon(icon_name, theme.DANGER if danger else theme.ACCENT, 22).pixmap(22, 22))
+        mark.setPixmap(icon(icon_name, theme.DANGER if danger else theme.MOSS, 20).pixmap(20, 20))
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon_layout.addWidget(mark)
         heading.addWidget(icon_frame, 0, Qt.AlignmentFlag.AlignTop)
@@ -87,6 +80,29 @@ class _DialogBase(QDialog):
         text_label.setWordWrap(True)
         text_label.setMinimumWidth(360)
         body.addWidget(text_label)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if not self.card.isVisible():
+            return
+        base = QRectF(self.card.geometry())
+        if base.isEmpty():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        layers = 4
+        radius = float(theme.RADIUS_L)
+        for i in range(layers, 0, -1):
+            alpha = max(2, int(16 * ((layers - i + 1) / layers) ** 1.6))
+            spread = i * 1.2
+            offset_y = i * 0.65
+            painter.setBrush(QColor(24, 38, 30, alpha))
+            painter.drawRoundedRect(
+                base.adjusted(-spread, -spread + offset_y, spread, spread + offset_y),
+                radius + spread * 0.35,
+                radius + spread * 0.35,
+            )
+        painter.end()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -151,7 +167,7 @@ class _DialogBase(QDialog):
     def done(self, r: int) -> None:  # noqa: N802
         if self._closing:
             return
-        d = dur(110)
+        d = dur(theme.MOTION_FAST)
         if d == 0 or not self.isVisible():
             super().done(r)
             return

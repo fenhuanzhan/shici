@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -17,8 +18,8 @@ from PySide6.QtTextToSpeech import QTextToSpeech
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from core.autostart import is_autostart_enabled, set_autostart, sync_autostart
-from core.database import Database, parse_iso, utc_now
-from core.hotkey import format_hotkey
+from core.database import Database, parse_iso, polish_provider_is_explicit, utc_now
+from core.hotkey import format_hotkey, is_process_excluded, parse_excluded_apps
 from core.ocr import OCRWorker
 from core.paths import APP_NAME
 from core.selection import (
@@ -165,7 +166,17 @@ class AppController(QObject):
         self._current_captured: CapturedSelection | None = None
         self._current_result: TranslationResult | None = None
         self._current_polish_result: PolishResult | None = None
+        self._current_polish_info: dict[str, object] = {"source": "auto", "effective": "local"}
         self._last_foreign_hwnd = 0
+        self._last_foreign_exe = ""
+        self._hotkeys_capturing = False
+        self._hotkeys_paused = self.db.get_bool("hotkeys_paused", False)
+        self._hotkeys_app_excluded = False
+        self._excluded_apps: list[str] = parse_excluded_apps(
+            self.db.get_setting("hotkey_excluded_apps", "")
+        )
+        self._pause_hotkeys_action = None
+        self._exclude_current_app_action = None
         self.review_rain = ReviewRain(self)
         self._review_queue: list[dict[str, Any]] = []
         self._review_index = 0
@@ -176,7 +187,7 @@ class AppController(QObject):
         self._tts: QTextToSpeech | None = None
 
         self._foreground_timer = QTimer(self)
-        self._foreground_timer.setInterval(650)
+        self._foreground_timer.setInterval(250)
         self._foreground_timer.timeout.connect(self._remember_foreground)
         self._foreground_timer.start()
 
@@ -213,6 +224,7 @@ class AppController(QObject):
         self.popup.translate_current_requested.connect(self._on_popup_translate_current)
         self.popup.engine_toggle_requested.connect(self._on_popup_engine_toggle)
         self.popup.engine_selected.connect(self._on_popup_engine_selected)
+        self.popup.polish_source_selected.connect(self._on_popup_polish_source_selected)
         self.popup.speak_requested.connect(self.speak)
         self.popup.dismissed.connect(self._on_popup_dismissed)
 
@@ -233,17 +245,19 @@ class AppController(QObject):
         self.orb.polish_requested.connect(lambda: self.polish_selection(prefer_last=True))
         self.orb.ocr_requested.connect(self.start_ocr_capture)
         self.orb.hide_requested.connect(lambda: self.set_orb_visible(False, persist=True))
+        self.orb.pause_hotkeys_toggled.connect(self.set_hotkeys_paused)
         self.orb.moved.connect(self._save_orb_position)
 
     def _create_hotkey(self) -> None:
         from core.hotkey import GlobalHotkey
 
         def build(setting: str, default: str, fallbacks: tuple[str, ...]):
-            sequence = self.db.get_setting(setting, default) or default
+            raw = self.db.get_setting(setting, default)
+            sequence = (raw if raw is not None else default).strip()
             hotkey = GlobalHotkey(sequence, self)
-            if not hotkey.registered:
+            if sequence and not hotkey.registered:
                 for fallback in fallbacks:
-                    if fallback == sequence:
+                    if fallback.lower() == sequence.lower():
                         continue
                     if hotkey.set_sequence(fallback):
                         self.db.set_setting(setting, fallback)
@@ -260,6 +274,7 @@ class AppController(QObject):
         self.ocr_hotkey = build("ocr_hotkey", "Alt+O", ("Alt+Shift+O", "Alt+F10", "Ctrl+Alt+O"))
         self.ocr_hotkey.activated.connect(self._on_ocr_hotkey)
         self.ocr_hotkey.registration_failed.connect(self._on_hotkey_failed)
+        self._sync_hotkey_active_state()
         # If startup had to fall back to another combination, the saved
         # settings changed after MainWindow was created; refresh the sidebar.
         self.window.sidebar.set_shortcuts(
@@ -299,6 +314,15 @@ class AppController(QObject):
         self._stop_rain_action.setVisible(False)
         self._stop_rain_action.triggered.connect(self.stop_floating_review)
         menu.addSeparator()
+        self._pause_hotkeys_action = menu.addAction("暂停全局快捷键")
+        self._pause_hotkeys_action.setCheckable(True)
+        _set_checked_menu_action(self._pause_hotkeys_action, self._hotkeys_paused)
+        self._pause_hotkeys_action.toggled.connect(
+            lambda checked: self.set_hotkeys_paused(checked, persist=True)
+        )
+        self._exclude_current_app_action = menu.addAction("在当前软件中暂停快捷键")
+        self._exclude_current_app_action.triggered.connect(self.toggle_exclude_last_app)
+        menu.aboutToShow.connect(self._update_tray_conflict_actions)
         self._orb_action = menu.addAction("显示悬浮球")
         self._orb_action.setCheckable(True)
         _set_checked_menu_action(self._orb_action, self.db.get_bool("show_orb", True))
@@ -350,12 +374,13 @@ class AppController(QObject):
             self.window.raise_()
             self.window.activateWindow()
         self._remember_foreground()
-        if not self.hotkey or not self.hotkey.registered:
-            self._toast("翻译快捷键未生效", "可在设置中换一个快捷键，或检查是否被其他程序占用。")
-        if not self.polish_hotkey or not self.polish_hotkey.registered:
-            self._toast("润色快捷键未生效", "可在设置中为划词润色指定另一个快捷键。")
-        if not self.ocr_hotkey or not self.ocr_hotkey.registered:
-            self._toast("OCR 快捷键未生效", "可在设置里为截图 OCR 指定另一个组合键。")
+        if not self._hotkeys_paused and not self._hotkeys_app_excluded:
+            if self.hotkey and self.hotkey.sequence and not self.hotkey.registered:
+                self._toast("翻译快捷键未生效", "可在设置中换一个快捷键，或检查是否被其他程序占用。")
+            if self.polish_hotkey and self.polish_hotkey.sequence and not self.polish_hotkey.registered:
+                self._toast("润色快捷键未生效", "可在设置中为划词润色指定另一个快捷键。")
+            if self.ocr_hotkey and self.ocr_hotkey.sequence and not self.ocr_hotkey.registered:
+                self._toast("OCR 快捷键未生效", "可在设置里为截图 OCR 指定另一个组合键。")
         if not self.db.get_bool("first_run_done", False):
             self.db.set_setting("first_run_done", True)
             QTimer.singleShot(
@@ -601,19 +626,35 @@ class AppController(QObject):
         self._current_result = None
         self._current_polish_result = None
         chosen_style = style or self.db.get_setting("polish_style", "fluent") or "fluent"
+        polish_info = self.translator.get_polish_target_info()
+        self._current_polish_info = polish_info
+        polish_source = str(polish_info.get("source") or "auto")
+        polish_effective = str(polish_info.get("effective") or "local")
 
         cached = (
             self.translator.get_cached_polish(resolved.text, chosen_style)
-            or self.popup.get_cached_polish(chosen_style)
+            or self.popup.get_cached_polish(chosen_style, polish_effective)
         )
         if cached is not None:
             self._current_polish_result = cached
-            self.popup.present_polished(resolved, cached, instant_switch=True)
+            self.popup.present_polished(
+                resolved,
+                cached,
+                instant_switch=True,
+                polish_source=polish_source,
+                polish_effective=polish_effective,
+            )
             return
 
         cancel_event = threading.Event()
         self._polish_cancel = cancel_event
-        self.popup.present_polish_loading(resolved, chosen_style, keep_position=keep_position)
+        self.popup.present_polish_loading(
+            resolved,
+            chosen_style,
+            keep_position=keep_position,
+            polish_source=polish_source,
+            polish_effective=polish_effective,
+        )
         worker = PolishWorker(self.translator, resolved.text, chosen_style, cancel_event, self)
         worker.chunk_ready.connect(lambda partial, t=token: self._on_polish_chunk(t, partial))
         worker.finished_result.connect(lambda result, t=token: self._on_polish_result(t, result))
@@ -660,12 +701,26 @@ class AppController(QObject):
         if token != self._translate_token or not self._current_captured:
             return
         self._current_polish_result = result
-        self.popup.present_polished(self._current_captured, result)
+        info = self._current_polish_info
+        self.popup.present_polished(
+            self._current_captured,
+            result,
+            polish_source=str(info.get("source") or "auto"),
+            polish_effective=str(info.get("effective") or "local"),
+        )
 
     def _on_polish_failed(self, token: int, message: str, detail: str) -> None:
         if token != self._translate_token or not self._current_captured:
             return
-        self.popup.present_error(self._current_captured, message, detail, mode="polish")
+        info = self._current_polish_info
+        self.popup.present_error(
+            self._current_captured,
+            message,
+            detail,
+            mode="polish",
+            polish_source=str(info.get("source") or "auto"),
+            polish_effective=str(info.get("effective") or "local"),
+        )
 
     def _on_popup_polish_requested(self, style: str) -> None:
         captured = self._current_captured or self.popup._captured
@@ -675,6 +730,19 @@ class AppController(QObject):
         if style:
             self.db.set_setting("polish_style", style)
         self._start_polish(captured, style, keep_position=True)
+
+    def _on_popup_polish_source_selected(self, source: str) -> None:
+        target = source if source in {"auto", "local", "cloud"} else "auto"
+        self.db.set_setting("polish_provider", target)
+        self.translator.clear_polish_cache()
+        self.popup.clear_polish_session_cache()
+        try:
+            self.window.settings.load()
+        except Exception:
+            pass
+        captured = self._current_captured or self.popup._captured
+        if captured and self.popup._mode == "polish":
+            self._start_polish(captured, self.popup._polish_style, keep_position=True)
 
     def _on_popup_translate_current(self) -> None:
         captured = self._current_captured or self.popup._captured
@@ -695,7 +763,16 @@ class AppController(QObject):
     def set_translation_provider(self, provider: str, *, show_feedback: bool = True) -> None:
         target = provider if provider in {"mymemory", "local", "openai", "deepl"} else "mymemory"
         self.db.set_setting("provider", target)
+        # Normalize only legacy implicit polish values to auto-follow; a source
+        # the user explicitly pinned (local or cloud) is preserved across
+        # translation source switches, in both cloud and local directions.
+        current_polish = (self.db.get_setting("polish_provider", "auto") or "auto").strip().lower()
+        if current_polish in {"local", "cloud"} and not polish_provider_is_explicit(
+            self.db, current_polish
+        ):
+            self.db.set_setting("polish_provider", "auto")
         self.translator.clear_polish_cache()
+        self.popup.clear_polish_session_cache()
         self._sync_provider_actions()
         try:
             self.window.settings.load()
@@ -1160,25 +1237,36 @@ class AppController(QObject):
 
     # ------------------------------------------------------------------ settings, tray, speech
     def apply_settings(self, values: dict) -> None:
-        hotkey_value = str(values.get("hotkey") or "Alt+Q")
+        raw_hotkey = values.get("hotkey", "Alt+Q")
+        hotkey_value = "" if raw_hotkey is None else str(raw_hotkey).strip()
         if self.hotkey and hotkey_value != self.hotkey.sequence:
             if not self.hotkey.set_sequence(hotkey_value):
                 self.db.set_setting("hotkey", self.hotkey.sequence)
-                self._toast("翻译快捷键没有切换成功", "这个组合可能已被其他程序占用，已保留原快捷键。")
-        polish_value = str(values.get("polish_hotkey") or "Alt+E")
+                if hotkey_value:
+                    self._toast("翻译快捷键没有切换成功", "这个组合可能已被其他程序占用，已保留原快捷键。")
+        raw_polish = values.get("polish_hotkey", "Alt+E")
+        polish_value = "" if raw_polish is None else str(raw_polish).strip()
         if self.polish_hotkey and polish_value != self.polish_hotkey.sequence:
             if not self.polish_hotkey.set_sequence(polish_value):
                 self.db.set_setting("polish_hotkey", self.polish_hotkey.sequence)
-                self._toast("润色快捷键没有切换成功", "这个组合可能已被其他程序占用，已保留原快捷键。")
-        ocr_value = str(values.get("ocr_hotkey") or "Alt+O")
+                if polish_value:
+                    self._toast("润色快捷键没有切换成功", "这个组合可能已被其他程序占用，已保留原快捷键。")
+        raw_ocr = values.get("ocr_hotkey", "Alt+O")
+        ocr_value = "" if raw_ocr is None else str(raw_ocr).strip()
         if self.ocr_hotkey and ocr_value != self.ocr_hotkey.sequence:
             if not self.ocr_hotkey.set_sequence(ocr_value):
                 self.db.set_setting("ocr_hotkey", self.ocr_hotkey.sequence)
-                self._toast("OCR 快捷键没有切换成功", "这个组合可能已被其他程序占用，已保留原快捷键。")
+                if ocr_value:
+                    self._toast("OCR 快捷键没有切换成功", "这个组合可能已被其他程序占用，已保留原快捷键。")
+        self._excluded_apps = parse_excluded_apps(str(values.get("hotkey_excluded_apps", "")))
+        self._hotkeys_app_excluded = bool(
+            self._last_foreign_exe and is_process_excluded(self._last_foreign_exe, self._excluded_apps)
+        )
+        self._sync_hotkey_active_state()
         self.window.sidebar.set_shortcuts(
-            self.hotkey.sequence if self.hotkey else "Alt+Q",
-            self.ocr_hotkey.sequence if self.ocr_hotkey else "Alt+O",
-            self.polish_hotkey.sequence if self.polish_hotkey else "Alt+E",
+            self.hotkey.sequence if self.hotkey else "",
+            self.ocr_hotkey.sequence if self.ocr_hotkey else "",
+            self.polish_hotkey.sequence if self.polish_hotkey else "",
         )
         self.set_orb_visible(_as_bool(values.get("show_orb"), True), persist=False)
         if "auto_start" in values:
@@ -1191,25 +1279,94 @@ class AppController(QObject):
             self.mouse_hook = None
         self._start_review_timer()
         self.translator.clear_polish_cache()
+        self.popup.clear_polish_session_cache()
         self._sync_provider_actions()
         self.refresh_due()
 
-    def _suspend_hotkey(self) -> None:
+    def _sync_hotkey_active_state(self) -> None:
+        should_suspend = self._hotkeys_capturing or self._hotkeys_paused or self._hotkeys_app_excluded
         for hotkey in (self.hotkey, self.polish_hotkey, self.ocr_hotkey):
-            if hotkey:
+            if not hotkey:
+                continue
+            if should_suspend:
                 hotkey.suspend()
+            elif hotkey.sequence:
+                hotkey.resume()
+
+    def set_hotkeys_paused(
+        self, paused: bool, *, persist: bool = True, show_feedback: bool = True
+    ) -> None:
+        self._hotkeys_paused = bool(paused)
+        if persist:
+            self.db.set_setting("hotkeys_paused", self._hotkeys_paused)
+        self._sync_hotkey_active_state()
+        if self._pause_hotkeys_action is not None:
+            _set_checked_menu_action(self._pause_hotkeys_action, self._hotkeys_paused)
+        try:
+            self.orb.set_hotkeys_paused(self._hotkeys_paused)
+        except Exception:
+            pass
+        if show_feedback:
+            if self._hotkeys_paused:
+                self._toast("已暂停全局快捷键", "不会再拦截其他软件的快捷键；仍可用悬浮球或托盘触发。")
+            else:
+                self._toast("已恢复全局快捷键", "全局快捷键已重新生效。")
+
+    def toggle_exclude_last_app(self) -> None:
+        exe = (self._last_foreign_exe or "").strip().lower()
+        if not exe:
+            self._toast("未识别到目标软件", "请先切换到需要避让的软件窗口，再点托盘菜单。")
+            return
+        if is_process_excluded(exe, self._excluded_apps):
+            self._excluded_apps = [
+                item for item in self._excluded_apps if not is_process_excluded(exe, [item])
+            ]
+            msg_title = f"已恢复在 {exe} 中使用快捷键"
+            msg_body = "切换到该软件时拾词快捷键将正常生效。"
+        else:
+            self._excluded_apps.append(exe)
+            msg_title = f"已在 {exe} 中自动暂停快捷键"
+            msg_body = "切换到该软件时自动释放快捷键，切回阅读器自动恢复。"
+        joined = ", ".join(self._excluded_apps)
+        self.db.set_setting("hotkey_excluded_apps", joined)
+        try:
+            self.window.settings.excluded_apps_edit.setText(joined)
+        except Exception:
+            pass
+        self._hotkeys_app_excluded = is_process_excluded(exe, self._excluded_apps)
+        self._sync_hotkey_active_state()
+        self._toast(msg_title, msg_body)
+
+    def _update_tray_conflict_actions(self) -> None:
+        if self._pause_hotkeys_action is not None:
+            _set_checked_menu_action(self._pause_hotkeys_action, self._hotkeys_paused)
+        if self._exclude_current_app_action is not None:
+            exe = (self._last_foreign_exe or "").strip().lower()
+            if exe:
+                self._exclude_current_app_action.setEnabled(True)
+                if is_process_excluded(exe, self._excluded_apps):
+                    self._exclude_current_app_action.setText(f"恢复在 {exe} 中使用快捷键")
+                else:
+                    self._exclude_current_app_action.setText(f"在 {exe} 中暂停快捷键")
+            else:
+                self._exclude_current_app_action.setEnabled(False)
+                self._exclude_current_app_action.setText("在当前软件中暂停快捷键")
+
+    def _suspend_hotkey(self) -> None:
+        self._hotkeys_capturing = True
+        self._sync_hotkey_active_state()
 
     def _resume_hotkey(self) -> None:
-        for hotkey in (self.hotkey, self.polish_hotkey, self.ocr_hotkey):
-            if hotkey:
-                hotkey.resume()
+        self._hotkeys_capturing = False
+        self._sync_hotkey_active_state()
 
     def refresh_due(self) -> None:
         due = int(self.db.stats().get("due", 0))
         self.orb.set_due_count(due)
         _set_checked_menu_action(self._orb_action, self.db.get_bool("show_orb", True))
         if hasattr(self.window, "sidebar"):
-            self.window.sidebar.review_button.setText(f"温故  {due}" if due else "温故")
+            self.window.sidebar.review_button.setText("温故")
+            self.window.sidebar.review_button.set_badge(due)
 
     def set_orb_visible(self, visible: bool, *, persist: bool = True) -> None:
         visible = bool(visible)
@@ -1287,8 +1444,16 @@ class AppController(QObject):
     def _on_selection_gesture(self, x: int, y: int, source_hwnd: int) -> None:
         if not self.db.get_bool("auto_select", False):
             return
+        if self._hotkeys_paused:
+            return
         if not source_hwnd or is_own_window(source_hwnd):
             return
+        try:
+            info = get_window_info(source_hwnd)
+            if info.process_name and is_process_excluded(info.process_name, self._excluded_apps):
+                return
+        except Exception:
+            pass
         QTimer.singleShot(
             120, lambda: self.translate_selection(preferred_hwnd=source_hwnd, quiet=True)
         )
@@ -1296,13 +1461,19 @@ class AppController(QObject):
     def _remember_foreground(self) -> None:
         try:
             info = get_window_info()
-            if (
-                info.hwnd
-                and info.title
-                and not is_own_window(info.hwnd)
-                and not is_system_shell_window(info.hwnd)
-            ):
+            is_foreign = bool(info.hwnd and not is_own_window(info.hwnd))
+            if is_foreign and info.title and not is_system_shell_window(info.hwnd):
                 self._last_foreign_hwnd = int(info.hwnd)
+                if info.process_name:
+                    self._last_foreign_exe = Path(info.process_name).name.lower()
+            excluded = bool(
+                is_foreign
+                and info.process_name
+                and is_process_excluded(info.process_name, self._excluded_apps)
+            )
+            if excluded != self._hotkeys_app_excluded:
+                self._hotkeys_app_excluded = excluded
+                self._sync_hotkey_active_state()
         except Exception:
             pass
 

@@ -18,11 +18,13 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -445,11 +447,11 @@ class EntryRow(QFrame):
         self.setProperty("selected", False)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(4)
+        layout.setContentsMargins(theme.SPACE_M, theme.SPACE_S + 2, theme.SPACE_M, theme.SPACE_S + 2)
+        layout.setSpacing(theme.SPACE_XS)
 
         top = QHBoxLayout()
-        top.setSpacing(8)
+        top.setSpacing(theme.SPACE_S)
         self.check = CheckMark(self)
         self.check.setVisible(False)
         self.check.toggled.connect(self._on_check_toggled)
@@ -462,10 +464,10 @@ class EntryRow(QFrame):
             phon = QLabel(f"/{phonetic}/")
             phon.setObjectName("Phonetic")
             top.addWidget(phon)
-        kind_label = {"word": "词", "phrase": "短语", "sentence": "句"}.get(
-            str(entry.get("kind")), "词"
+        kind_label = {"word": "单词", "phrase": "短语", "sentence": "句子"}.get(
+            str(entry.get("kind")), "单词"
         )
-        top.addWidget(Pill(kind_label, accent=str(entry.get("kind")) == "sentence"))
+        top.addWidget(Pill(kind_label, accent=False))
         count = int(entry.get("lookup_count") or 1)
         if count > 1:
             count_label = QLabel(f"×{count}")
@@ -572,7 +574,7 @@ class EmptyState(QWidget):
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         image = QLabel()
-        image.setPixmap(icon_pixmap(icon_name, theme.ACCENT, 52, 1.4))
+        image.setPixmap(icon_pixmap(icon_name, theme.MOSS, 48, 1.4))
         image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(image)
         title_label = QLabel(title)
@@ -616,13 +618,58 @@ class PageHeader(QWidget):
             layout.addWidget(subtitle_label)
 
 
+class StyledComboBox(QComboBox):
+    """QComboBox with a crisp vector chevron indicator on the right."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        color = QColor(theme.MUTED if self.isEnabled() else theme.LINE)
+        pen = QPen(color, 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        cx = self.width() - 14.0
+        cy = self.height() / 2.0
+        painter.drawLine(QPointF(cx - 4.0, cy - 1.8), QPointF(cx, cy + 2.2))
+        painter.drawLine(QPointF(cx, cy + 2.2), QPointF(cx + 4.0, cy - 1.8))
+        painter.end()
+
+
+class StyledSpinBox(QSpinBox):
+    """QSpinBox with clean vector up/down stepper arrows and a hairline separator."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        sep_x = self.width() - 22.0
+        painter.setPen(QPen(QColor(theme.LINE), 1.0))
+        painter.drawLine(QPointF(sep_x, 6.0), QPointF(sep_x, self.height() - 6.0))
+        color = QColor(theme.MUTED if self.isEnabled() else theme.LINE)
+        pen = QPen(color, 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        cx = self.width() - 11.0
+        mid = self.height() / 2.0
+        up_y = mid - 4.5
+        dn_y = mid + 4.5
+        painter.drawLine(QPointF(cx - 3.2, up_y + 1.5), QPointF(cx, up_y - 1.8))
+        painter.drawLine(QPointF(cx, up_y - 1.8), QPointF(cx + 3.2, up_y + 1.5))
+        painter.drawLine(QPointF(cx - 3.2, dn_y - 1.5), QPointF(cx, dn_y + 1.8))
+        painter.drawLine(QPointF(cx, dn_y + 1.8), QPointF(cx + 3.2, dn_y - 1.5))
+        painter.end()
+
+
 class Sparkline(QWidget):
-    """Tiny activity chart drawn from (label, value) pairs."""
+    """Compact 7-day rounded bar chart drawn from (label, value) pairs."""
 
     def __init__(self, points: list[tuple[str, int]] | None = None, parent: QWidget | None = None):
         super().__init__(parent)
         self._points = points or []
-        self.setMinimumHeight(96)
+        self.setMinimumHeight(108)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_points(self, points: list[tuple[str, int]]) -> None:
@@ -636,42 +683,55 @@ class Sparkline(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         width = self.width()
         height = self.height()
-        left, right, top, bottom = 28, 28, 24, 26
+        left, right, top, bottom = 14, 14, 24, 24
         chart_w = max(1, width - left - right)
         chart_h = max(1, height - top - bottom)
+        n = len(self._points)
+        slot_w = chart_w / max(1, n)
+        bar_w = max(8.0, min(24.0, slot_w * 0.48))
         max_value = max(1, max(v for _, v in self._points))
-        step = chart_w / max(1, len(self._points) - 1)
+        base_y = top + chart_h
 
-        path = QPainterPath()
-        fill = QPainterPath()
-        coords = []
-        for i, (_, value) in enumerate(self._points):
-            x = left + step * i
-            y = top + chart_h - (value / max_value) * chart_h
-            coords.append((x, y))
-            if i == 0:
-                path.moveTo(x, y)
-                fill.moveTo(x, top + chart_h)
-                fill.lineTo(x, y)
+        # Top dashed reference line & bottom baseline
+        ref_pen = QPen(QColor(theme.LINE), 1.0, Qt.PenStyle.DashLine)
+        painter.setPen(ref_pen)
+        painter.drawLine(QPointF(left, top), QPointF(width - right, top))
+        painter.setPen(QPen(QColor(theme.LINE), 1.0))
+        painter.drawLine(QPointF(left, base_y), QPointF(width - right, base_y))
+
+        val_font = QFont(theme.FONT_SANS)
+        val_font.setPixelSize(theme.FONT_CAPTION)
+        lbl_font = QFont(theme.FONT_SANS)
+        lbl_font.setPixelSize(theme.FONT_CAPTION)
+
+        for i, (label, value) in enumerate(self._points):
+            cx = left + slot_w * (i + 0.5)
+            bx = cx - bar_w / 2.0
+            if value > 0:
+                bh = max(6.0, (value / max_value) * chart_h)
+                by = base_y - bh
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(theme.MOSS))
+                painter.drawRoundedRect(QRectF(bx, by, bar_w, bh), 4.0, 4.0)
+                painter.setPen(QColor(theme.INK_SOFT))
+                painter.setFont(val_font)
+                painter.drawText(
+                    QRectF(cx - 20.0, by - 18.0, 40.0, 16.0),
+                    Qt.AlignmentFlag.AlignCenter,
+                    str(value),
+                )
             else:
-                path.lineTo(x, y)
-                fill.lineTo(x, y)
-        fill.lineTo(coords[-1][0], top + chart_h)
-        fill.closeSubpath()
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(theme.SURFACE_ALT))
+                painter.drawRoundedRect(QRectF(bx, base_y - 2.0, bar_w, 2.0), 1.0, 1.0)
 
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(theme.ACCENT_SOFT))
-        painter.drawPath(fill)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(theme.ACCENT), 1.8))
-        painter.drawPath(path)
-
-        painter.setPen(QColor(theme.MUTED))
-        font = QFont(theme.FONT_SANS, 8)
-        painter.setFont(font)
-        for i, (label, _) in enumerate(self._points):
-            x = left + step * i
-            painter.drawText(QRectF(x - 22, height - 18, 44, 16), Qt.AlignmentFlag.AlignCenter, label)
+            painter.setPen(QColor(theme.MUTED))
+            painter.setFont(lbl_font)
+            painter.drawText(
+                QRectF(cx - 24.0, base_y + 5.0, 48.0, 17.0),
+                Qt.AlignmentFlag.AlignCenter,
+                label,
+            )
         painter.end()
 
 

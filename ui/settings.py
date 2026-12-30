@@ -18,25 +18,33 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from core.autostart import is_autostart_enabled
-from core.database import Database
-from core.hotkey import format_hotkey, is_valid_hotkey, normalize_hotkey, parse_hotkey
+from core.database import Database, polish_provider_is_explicit
+from core.hotkey import (
+    COMMON_EXCLUDED_APPS,
+    HOTKEY_PRESETS,
+    format_hotkey,
+    is_conflict_prone_hotkey,
+    is_valid_hotkey,
+    normalize_hotkey,
+    parse_excluded_apps,
+    parse_hotkey,
+)
 from core.offline_dict import OfflineDictionary
 from core.paths import APP_NAME, VERSION, app_data_dir
 from core.translator import (
@@ -57,7 +65,10 @@ from ui.widgets import (
     Hairline,
     PageHeader,
     SegmentedBar,
+    StyledComboBox,
+    StyledSpinBox,
     ToggleSwitch,
+    icon_button,
     make_button,
 )
 
@@ -70,7 +81,7 @@ class HotkeyEdit(QLineEdit):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setReadOnly(True)
-        self.setPlaceholderText("点击后按下键盘或鼠标键")
+        self.setPlaceholderText("未启用（点击录制，Backspace 停用）")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedWidth(210)
         self._capturing = False
@@ -166,6 +177,12 @@ class HotkeyEdit(QLineEdit):
             return
         modifiers = event.modifiers()
         key = event.key()
+        if key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete) and not self._modifier_parts(modifiers):
+            self._sequence = ""
+            self.setText("")
+            self.changed.emit("")
+            self.clearFocus()
+            return
         if key in (
             Qt.Key.Key_Control,
             Qt.Key.Key_Alt,
@@ -207,26 +224,66 @@ class HotkeyEdit(QLineEdit):
         self.clearFocus()
 
 
+def _describe_test_error(exc: Exception) -> str:
+    message = " ".join(str(exc).split()) or exc.__class__.__name__
+    detail = getattr(exc, "detail", "")
+    if isinstance(detail, str):
+        detail = " ".join(detail.split())
+    if detail and detail not in message:
+        return f"{message}（{detail[:180]}）"
+    return message
+
+
 class _TestThread(QThread):
     finished_result = Signal(bool, str)
 
-    def __init__(self, translator: Translator, mode: str = "translate", parent=None):
+    def __init__(
+        self,
+        translator: Translator,
+        mode: str = "translate",
+        parent=None,
+        *,
+        base_url: str = "",
+        api_key: str = "",
+        model: str = "",
+        api_format: str = "openai",
+        is_local: bool = False,
+        target_label: str = "",
+    ):
         super().__init__(parent)
         self.translator = translator
         self.mode = mode
+        self.base_url = base_url
+        self.api_key = api_key
+        self.model = model
+        self.api_format = api_format
+        self.is_local = is_local
+        self.target_label = target_label
 
     def run(self) -> None:
         try:
             if self.mode == "polish":
-                res = self.translator.polish(
-                    "Hence, this draft shows our method works cleanly.", style="fluent"
+                res = self.translator.test_polish(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    model=self.model,
+                    api_format=self.api_format,
+                    is_local=self.is_local,
                 )
-                self.finished_result.emit(True, f"{res.provider} · {res.polished[:70]}")
-                return
-            result = self.translator.test()
-            self.finished_result.emit(True, f"{result.provider} · {result.translation}")
+                output = res.polished
+            else:
+                res = self.translator.test_translation(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    model=self.model,
+                    api_format=self.api_format,
+                    is_local=self.is_local,
+                )
+                output = res.translation
+            prefix = f"{self.target_label} · " if self.target_label else ""
+            self.finished_result.emit(True, f"{prefix}{res.provider} · {output[:70]}")
         except Exception as exc:
-            self.finished_result.emit(False, str(exc))
+            self.finished_result.emit(False, _describe_test_error(exc))
 
 
 class _DetectModelsThread(QThread):
@@ -286,6 +343,27 @@ class _LaunchLocalThread(QThread):
             self.finished_launch.emit(False, [], str(exc))
 
 
+class _BottomFade(QWidget):
+    """Soft paper fade at the bottom of a scroll viewport so clipped rows never look harsh."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFixedHeight(22)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        grad = QLinearGradient(0, 0, 0, self.height())
+        c0 = QColor(theme.PAPER)
+        c0.setAlpha(0)
+        c1 = QColor(theme.PAPER)
+        c1.setAlpha(245)
+        grad.setColorAt(0.0, c0)
+        grad.setColorAt(1.0, c1)
+        painter.fillRect(self.rect(), grad)
+        painter.end()
+
+
 class SettingsPage(QWidget):
     saved = Signal(dict)
     hotkey_capture_started = Signal()
@@ -299,6 +377,7 @@ class SettingsPage(QWidget):
         self._detect_thread: _DetectModelsThread | None = None
         self._launch_thread: _LaunchLocalThread | None = None
         self._loading = False
+        self._polish_pin_explicit = False
         self._scroll_anim: QPropertyAnimation | None = None
         self._scroll_programmatic = False
         self._section_cards: list[Card] = []
@@ -319,7 +398,7 @@ class SettingsPage(QWidget):
         self._section_group = QButtonGroup(self)
         self._section_group.setExclusive(True)
         for idx, title in enumerate(
-            ("翻译引擎", "大模型与润色", "取词与快捷键", "温故", "数据与关于")
+            ("翻译源", "模型与润色", "快捷键与取词", "温故与界面", "隐私与数据")
         ):
             btn = QPushButton(title)
             btn.setObjectName("SegmentButton")
@@ -340,15 +419,17 @@ class SettingsPage(QWidget):
         self._scroll = scroll
         content = QWidget()
         self.content_layout = QVBoxLayout(content)
-        self.content_layout.setContentsMargins(0, 0, 8, 24)
+        self.content_layout.setContentsMargins(0, 0, 12, 32)
         self.content_layout.setSpacing(14)
         scroll.setWidget(content)
         scroll.verticalScrollBar().valueChanged.connect(self._sync_section_from_scroll)
         root.addWidget(scroll, 1)
+        self._scroll_fade = _BottomFade(scroll.viewport())
+        self._scroll_fade.raise_()
 
         # ------------------------------------------------------------ translation
         translation_card = Card(padding=18, spacing=10)
-        section = QLabel("翻译引擎")
+        section = QLabel("翻译源")
         section.setObjectName("SectionTitle")
         translation_card.body.addWidget(section)
         section_hint = QLabel("默认优先查本地离线词典；遇到长句或学术内容可随时切换到本地或云端大模型。")
@@ -361,7 +442,7 @@ class SettingsPage(QWidget):
         provider_label.setObjectName("Muted")
         provider_row.addWidget(provider_label)
         provider_row.addStretch(1)
-        self.provider_combo = QComboBox()
+        self.provider_combo = StyledComboBox()
         self.provider_combo.setFixedWidth(330)
         self.provider_combo.addItem("本地词典优先 · 离线词典 + 免费补充", "mymemory")
         self.provider_combo.addItem("本地大模型 · llama.cpp / Ollama", "local")
@@ -441,11 +522,39 @@ class SettingsPage(QWidget):
         deepl_layout.addWidget(deepl_note)
         self.provider_stack.addWidget(deepl_page)
         translation_card.body.addWidget(self.provider_stack)
+        translation_card.body.addWidget(Hairline())
+
+        offline_row = self._setting_row(
+            "离线词典", "在线词典不可用时自动查本地 FreeDict，断网也有音标与释义。"
+        )
+        self.offline_switch = ToggleSwitch()
+        offline_row.addWidget(self.offline_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+        translation_card.body.addLayout(offline_row)
+
+        dict_path_row = QHBoxLayout()
+        dict_path_label = QLabel("扩展词典")
+        dict_path_label.setObjectName("Muted")
+        dict_path_row.addWidget(dict_path_label)
+        dict_path_row.addStretch(1)
+        self.offline_path_edit = QLineEdit()
+        self.offline_path_edit.setPlaceholderText("可选：ECDICT stardict.db")
+        self.offline_path_edit.setFixedWidth(210)
+        dict_path_row.addWidget(self.offline_path_edit)
+        dict_scan = make_button("自动查找", "ghost", icon_name="refresh")
+        dict_scan.clicked.connect(self._auto_find_dict)
+        dict_path_row.addWidget(dict_scan)
+        dict_browse = make_button("选择…", "ghost", icon_name="external")
+        dict_browse.clicked.connect(self._choose_dict)
+        dict_path_row.addWidget(dict_browse)
+        translation_card.body.addLayout(dict_path_row)
+        self.dict_status = QLabel("内置 FreeDict 词典")
+        self.dict_status.setObjectName("Faint")
+        translation_card.body.addWidget(self.dict_status)
         self.content_layout.addWidget(translation_card)
 
         # ------------------------------------------------------------ LLM & Polish
         llm_card = Card(padding=18, spacing=10)
-        llm_title = QLabel("大模型与表达润色")
+        llm_title = QLabel("模型与润色")
         llm_title.setObjectName("SectionTitle")
         llm_card.body.addWidget(llm_title)
         llm_hint = QLabel("无论当前翻译源是否设为“本地词典优先”，下方均可直接配置本地大模型或云端 API 接口。")
@@ -456,11 +565,11 @@ class SettingsPage(QWidget):
 
         polish_provider_row = self._setting_row(
             "润色模型来源",
-            "可单独指定划词润色使用本地大模型，还是使用下方配置的云端 API。",
+            "自动会跟随翻译源；翻译源为词典等非大模型项时，优先已配置的云端模型，否则使用本地模型。也可在此单独固定来源。",
         )
-        self.polish_provider_combo = QComboBox()
+        self.polish_provider_combo = StyledComboBox()
         self.polish_provider_combo.setFixedWidth(330)
-        self.polish_provider_combo.addItem("自动（跟随大模型；默认本地模型）", "auto")
+        self.polish_provider_combo.addItem("自动（跟随翻译源；优先已配置云端）", "auto")
         self.polish_provider_combo.addItem("本地大模型（8081 / llama.cpp）", "local")
         self.polish_provider_combo.addItem("云端大模型（使用下方云端 API）", "cloud")
         self.polish_provider_combo.currentIndexChanged.connect(self._polish_provider_changed)
@@ -471,7 +580,7 @@ class SettingsPage(QWidget):
             "默认润色风格",
             "划词润色时保持原文语言不变，仅优化语法、表达和语气。",
         )
-        self.polish_style_combo = QComboBox()
+        self.polish_style_combo = StyledComboBox()
         self.polish_style_combo.setFixedWidth(330)
         for style_key, (style_label, *_) in POLISH_STYLES.items():
             self.polish_style_combo.addItem(style_label, style_key)
@@ -491,7 +600,7 @@ class SettingsPage(QWidget):
             "领域指令模板",
             "可选学术摘要、审稿回复等常用语气预设，填入下方自定义指令框。",
         )
-        self.polish_preset_combo = QComboBox()
+        self.polish_preset_combo = StyledComboBox()
         self.polish_preset_combo.setFixedWidth(330)
         for p_key, (p_label, _) in POLISH_DOMAIN_PRESETS.items():
             self.polish_preset_combo.addItem(p_label, p_key)
@@ -611,12 +720,12 @@ class SettingsPage(QWidget):
         openai_layout.setContentsMargins(0, 4, 0, 0)
         openai_layout.setSpacing(6)
 
-        self.cloud_preset_combo = QComboBox()
+        self.cloud_preset_combo = StyledComboBox()
         for preset_key, (preset_label, *_) in CLOUD_API_PRESETS.items():
             self.cloud_preset_combo.addItem(preset_label, preset_key)
         self.cloud_preset_combo.activated.connect(self._cloud_preset_selected)
 
-        self.openai_format_combo = QComboBox()
+        self.openai_format_combo = StyledComboBox()
         for fmt_key, fmt_label in CLOUD_API_FORMATS.items():
             self.openai_format_combo.addItem(fmt_label, fmt_key)
         self.openai_format_combo.currentIndexChanged.connect(self._cloud_format_changed)
@@ -666,23 +775,39 @@ class SettingsPage(QWidget):
 
         # ------------------------------------------------------------ capture
         capture_card = Card(padding=18, spacing=10)
-        capture_title = QLabel("取词与快捷键")
+        capture_title = QLabel("快捷键与取词")
         capture_title.setObjectName("SectionTitle")
         capture_card.body.addWidget(capture_title)
-        capture_hint = QLabel("在浏览器、PDF 阅读器、Word 或其他应用里选中文字，然后按快捷键。")
+        capture_hint = QLabel("在浏览器、PDF 阅读器、Word 或其他应用里选中文字，然后按快捷键；容易冲突时可换方案或设置自动避让。")
         capture_hint.setObjectName("Muted")
         capture_hint.setWordWrap(True)
         capture_card.body.addWidget(capture_hint)
         capture_card.body.addWidget(Hairline())
 
+        preset_hk_row = self._setting_row(
+            "防冲突快捷键方案",
+            "一键切换三修饰键、鼠标侧键等不易与 IDE / CAD / Word 冲突的组合。",
+        )
+        self.hotkey_preset_combo = StyledComboBox()
+        self.hotkey_preset_combo.setFixedWidth(246)
+        self.hotkey_preset_combo.addItem("一键切换防冲突方案…", "")
+        for p_key, p_label, *_ in HOTKEY_PRESETS:
+            self.hotkey_preset_combo.addItem(p_label, p_key)
+        self.hotkey_preset_combo.activated.connect(self._hotkey_preset_selected)
+        preset_hk_row.addWidget(self.hotkey_preset_combo)
+        capture_card.body.addLayout(preset_hk_row)
+
         hotkey_row = self._setting_row(
             "翻译快捷键",
-            "点击输入框后直接按下键盘组合键，或按下鼠标中键 / 侧键 / Alt+鼠标键。",
+            "点击输入框后直接按下键盘组合键或鼠标键；按 Backspace 或点右侧 × 可停用。",
         )
         self.hotkey_edit = HotkeyEdit()
         self.hotkey_edit.capture_started.connect(self.hotkey_capture_started)
         self.hotkey_edit.capture_finished.connect(self.hotkey_capture_finished)
+        hotkey_clear = icon_button("close", "停用此快捷键", size=14)
+        hotkey_clear.clicked.connect(lambda _c=False: self._clear_hotkey_edit(self.hotkey_edit))
         hotkey_row.addWidget(self.hotkey_edit)
+        hotkey_row.addWidget(hotkey_clear)
         capture_card.body.addLayout(hotkey_row)
 
         polish_hotkey_row = self._setting_row(
@@ -692,7 +817,10 @@ class SettingsPage(QWidget):
         self.polish_hotkey_edit = HotkeyEdit()
         self.polish_hotkey_edit.capture_started.connect(self.hotkey_capture_started)
         self.polish_hotkey_edit.capture_finished.connect(self.hotkey_capture_finished)
+        polish_clear = icon_button("close", "停用此快捷键", size=14)
+        polish_clear.clicked.connect(lambda _c=False: self._clear_hotkey_edit(self.polish_hotkey_edit))
         polish_hotkey_row.addWidget(self.polish_hotkey_edit)
+        polish_hotkey_row.addWidget(polish_clear)
         capture_card.body.addLayout(polish_hotkey_row)
 
         ocr_hotkey_row = self._setting_row(
@@ -702,35 +830,31 @@ class SettingsPage(QWidget):
         self.ocr_hotkey_edit = HotkeyEdit()
         self.ocr_hotkey_edit.capture_started.connect(self.hotkey_capture_started)
         self.ocr_hotkey_edit.capture_finished.connect(self.hotkey_capture_finished)
+        ocr_clear = icon_button("close", "停用此快捷键", size=14)
+        ocr_clear.clicked.connect(lambda _c=False: self._clear_hotkey_edit(self.ocr_hotkey_edit))
         ocr_hotkey_row.addWidget(self.ocr_hotkey_edit)
+        ocr_hotkey_row.addWidget(ocr_clear)
         capture_card.body.addLayout(ocr_hotkey_row)
 
-        offline_row = self._setting_row(
-            "离线词典", "在线词典不可用时自动查本地 FreeDict，断网也有音标与释义。"
-        )
-        self.offline_switch = ToggleSwitch()
-        offline_row.addWidget(self.offline_switch, 0, Qt.AlignmentFlag.AlignVCenter)
-        capture_card.body.addLayout(offline_row)
+        self.hotkey_conflict_hint = QLabel("")
+        self.hotkey_conflict_hint.setObjectName("Faint")
+        self.hotkey_conflict_hint.setWordWrap(True)
+        capture_card.body.addWidget(self.hotkey_conflict_hint)
+        capture_card.body.addWidget(Hairline())
 
-        dict_path_row = QHBoxLayout()
-        dict_path_label = QLabel("扩展词典")
-        dict_path_label.setObjectName("Muted")
-        dict_path_row.addWidget(dict_path_label)
-        dict_path_row.addStretch(1)
-        self.offline_path_edit = QLineEdit()
-        self.offline_path_edit.setPlaceholderText("可选：ECDICT stardict.db")
-        self.offline_path_edit.setFixedWidth(210)
-        dict_path_row.addWidget(self.offline_path_edit)
-        dict_scan = make_button("自动查找", "ghost", icon_name="refresh")
-        dict_scan.clicked.connect(self._auto_find_dict)
-        dict_path_row.addWidget(dict_scan)
-        dict_browse = make_button("选择…", "ghost", icon_name="external")
-        dict_browse.clicked.connect(self._choose_dict)
-        dict_path_row.addWidget(dict_browse)
-        capture_card.body.addLayout(dict_path_row)
-        self.dict_status = QLabel("内置 FreeDict 词典")
-        self.dict_status.setObjectName("Faint")
-        capture_card.body.addWidget(self.dict_status)
+        exclude_row = self._setting_row(
+            "在这些软件中自动暂停快捷键",
+            "填写进程名（逗号分隔），切换到这些软件时自动释放快捷键，切回阅读器自动恢复。也可在托盘菜单一键添加当前软件。",
+        )
+        self.excluded_apps_edit = QLineEdit()
+        self.excluded_apps_edit.setPlaceholderText("例如：code.exe, photoshop.exe, acad.exe")
+        self.excluded_apps_edit.setFixedWidth(246)
+        self.add_excluded_button = make_button("快速添加 ▾", "ghost")
+        self.add_excluded_button.clicked.connect(self._open_excluded_app_menu)
+        exclude_row.addWidget(self.excluded_apps_edit)
+        exclude_row.addWidget(self.add_excluded_button)
+        capture_card.body.addLayout(exclude_row)
+        capture_card.body.addWidget(Hairline())
 
         self.auto_select_switch = ToggleSwitch()
         capture_card.body.addLayout(
@@ -746,14 +870,6 @@ class SettingsPage(QWidget):
                 "显示桌面悬浮球",
                 "悬浮在屏幕边缘，单击翻译选区，右键可开始温故。",
                 self.show_orb_switch,
-            )
-        )
-        self.reduce_motion_switch = ToggleSwitch()
-        capture_card.body.addLayout(
-            self._switch_row(
-                "减少界面动效",
-                "关闭页面切换、弹窗与背景粒子动画，适合远程桌面或低性能设备。",
-                self.reduce_motion_switch,
             )
         )
         self.auto_save_switch = ToggleSwitch()
@@ -785,7 +901,7 @@ class SettingsPage(QWidget):
 
         # ------------------------------------------------------------ review
         review_card = Card(padding=18, spacing=10)
-        review_title = QLabel("温故节奏")
+        review_title = QLabel("温故与界面")
         review_title.setObjectName("SectionTitle")
         review_card.body.addWidget(review_title)
         review_hint = QLabel("拾词会按记忆曲线安排下次出现的时间，并在合适的间隔里把词卡浮到屏幕上。")
@@ -798,7 +914,7 @@ class SettingsPage(QWidget):
             "冷却间隔",
             "两轮自动落词之间的最小间隔；词条按遗忘曲线到期后会自动在屏幕边角落下（每次 1–3 个）。",
         )
-        self.interval_spin = QSpinBox()
+        self.interval_spin = StyledSpinBox()
         self.interval_spin.setRange(2, 240)
         self.interval_spin.setSuffix(" 分钟")
         self.interval_spin.setFixedWidth(130)
@@ -806,7 +922,7 @@ class SettingsPage(QWidget):
         review_card.body.addLayout(interval_row)
 
         batch_row = self._setting_row("每组数量", "界面复习每组词数；落词悬浮自动控制为每次 1–3 个。")
-        self.batch_spin = QSpinBox()
+        self.batch_spin = StyledSpinBox()
         self.batch_spin.setRange(1, 20)
         self.batch_spin.setSuffix(" 个")
         self.batch_spin.setFixedWidth(130)
@@ -821,50 +937,60 @@ class SettingsPage(QWidget):
                 self.review_auto_rain_switch,
             )
         )
+        self.reduce_motion_switch = ToggleSwitch()
+        review_card.body.addLayout(
+            self._switch_row(
+                "减少界面动效",
+                "关闭页面切换、弹窗与背景粒子动画，适合远程桌面或低性能设备。",
+                self.reduce_motion_switch,
+            )
+        )
         self.content_layout.addWidget(review_card)
 
-        # ------------------------------------------------------------ data
+        # ------------------------------------------------------------ privacy & data
         data_card = Card(padding=18, spacing=10)
-        data_title = QLabel("数据")
+        data_title = QLabel("隐私与数据")
         data_title.setObjectName("SectionTitle")
         data_card.body.addWidget(data_title)
-        path_label = QLabel(f"词库与设置保存在：{app_data_dir()}")
-        path_label.setObjectName("Muted")
+        privacy_text = QLabel(
+            "所有词条、笔记和翻译记录只保存在本机，不上传阅读历史。"
+            "仅在调用在线翻译或润色时，才将当前选中的文本发送给你选择的翻译服务。"
+        )
+        privacy_text.setObjectName("Muted")
+        privacy_text.setWordWrap(True)
+        data_card.body.addWidget(privacy_text)
+        path_label = QLabel("词库与设置位置：%APPDATA%\\Shici")
+        path_label.setObjectName("Faint")
+        path_label.setToolTip(str(app_data_dir()))
         path_label.setWordWrap(True)
         data_card.body.addWidget(path_label)
         data_card.body.addWidget(Hairline())
+
         data_row = QHBoxLayout()
         open_folder = make_button("打开数据文件夹", "ghost", icon_name="external")
         open_folder.clicked.connect(self._open_folder)
         data_row.addWidget(open_folder)
         data_row.addStretch(1)
+        about_meta = QLabel(f"{APP_NAME} · v{VERSION} · 读到哪里，就把哪里留下。")
+        about_meta.setObjectName("Faint")
+        data_row.addWidget(about_meta)
+        data_card.body.addLayout(data_row)
+
+        data_card.body.addWidget(Hairline())
+        danger_row = QHBoxLayout()
+        danger_note = QLabel("危险操作：清空后不可恢复。")
+        danger_note.setObjectName("Faint")
+        danger_row.addWidget(danger_note)
+        danger_row.addStretch(1)
         clear_button = make_button("清空生词本…", "danger", icon_name="trash", icon_color=theme.DANGER)
         clear_button.clicked.connect(self._clear_data)
-        data_row.addWidget(clear_button)
-        data_card.body.addLayout(data_row)
+        danger_row.addWidget(clear_button)
+        data_card.body.addLayout(danger_row)
         self.content_layout.addWidget(data_card)
-
-        # ------------------------------------------------------------ about
-        about_card = Card(padding=18, spacing=6)
-        about_row = QHBoxLayout()
-        about_title = QLabel(f"{APP_NAME} · {VERSION}")
-        about_title.setObjectName("SectionTitle")
-        about_row.addWidget(about_title)
-        about_row.addStretch(1)
-        about_note = QLabel("读到哪里，就把哪里留下。")
-        about_note.setObjectName("Faint")
-        about_row.addWidget(about_note)
-        about_card.body.addLayout(about_row)
-        about_text = QLabel(
-            "拾词在本地保存你的词条与翻译记录，不上传阅读内容。"
-            "翻译时会把选中的文字发送给所选翻译服务，这是获得译文的必要步骤。"
-        )
-        about_text.setObjectName("Muted")
-        about_text.setWordWrap(True)
-        about_card.body.addWidget(about_text)
-        self.content_layout.addWidget(about_card)
         self.content_layout.addStretch(1)
         self._section_cards = [translation_card, llm_card, capture_card, review_card, data_card]
+
+        self._wire_dirty_signals()
 
         root.addWidget(Hairline())
         footer = QHBoxLayout()
@@ -928,7 +1054,7 @@ class SettingsPage(QWidget):
             except RuntimeError:
                 pass
             self._scroll_anim = None
-        d = dur(Motion.SLOW)
+        d = dur(Motion.BASE)
         if d == 0 or not self.isVisible() or bar.value() == target:
             bar.setValue(target)
             return
@@ -937,7 +1063,7 @@ class SettingsPage(QWidget):
         anim.setDuration(d)
         anim.setStartValue(bar.value())
         anim.setEndValue(target)
-        anim.setEasingCurve(Motion.EMPHASIZED)
+        anim.setEasingCurve(Motion.OUT)
         anim.finished.connect(self._on_scroll_anim_finished)
         self._scroll_anim = anim
         anim.start(QAbstractAnimation.DeletionPolicy.KeepWhenStopped)
@@ -952,21 +1078,171 @@ class SettingsPage(QWidget):
             except RuntimeError:
                 pass
 
+    def _sync_scroll_fade(self) -> None:
+        if not hasattr(self, "_scroll_fade"):
+            return
+        vp = self._scroll.viewport()
+        h = self._scroll_fade.height()
+        self._scroll_fade.setGeometry(0, max(0, vp.height() - h), max(0, vp.width()), h)
+        bar = self._scroll.verticalScrollBar()
+        self._scroll_fade.setVisible(bar.maximum() > 0 and bar.value() < bar.maximum() - 2)
+        self._scroll_fade.raise_()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_scroll_fade()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_scroll_fade()
+
     def _sync_section_from_scroll(self, value: int) -> None:
+        self._sync_scroll_fade()
         if self._scroll_programmatic or not self._section_cards:
             return
         bar = self._scroll.verticalScrollBar()
-        if bar.maximum() > 0 and value >= bar.maximum() - 12:
+        if bar.maximum() > 0 and value >= bar.maximum() - 4:
             active = len(self._section_cards) - 1
         else:
             active = 0
             for idx, card in enumerate(self._section_cards):
-                if card.y() <= value + 36:
+                if card.y() <= value + 40:
                     active = idx
         if 0 <= active < len(self._section_buttons):
             btn = self._section_buttons[active]
             if not btn.isChecked():
                 btn.setChecked(True)
+
+    def _wire_dirty_signals(self) -> None:
+        for combo in (
+            self.provider_combo,
+            self.polish_provider_combo,
+            self.polish_style_combo,
+            self.polish_preset_combo,
+            self.cloud_preset_combo,
+            self.openai_format_combo,
+        ):
+            combo.currentIndexChanged.connect(self._mark_dirty)
+        for edit in (
+            self.email_edit,
+            self.deepl_key_edit,
+            self.polish_custom_edit,
+            self.local_base_edit,
+            self.local_model_edit,
+            self.local_key_edit,
+            self.local_script_edit,
+            self.base_edit,
+            self.model_edit,
+            self.openai_key_edit,
+            self.offline_path_edit,
+            self.hotkey_edit,
+            self.polish_hotkey_edit,
+            self.ocr_hotkey_edit,
+            self.excluded_apps_edit,
+        ):
+            edit.textChanged.connect(self._mark_dirty)
+        for hk_edit in (self.hotkey_edit, self.polish_hotkey_edit, self.ocr_hotkey_edit):
+            hk_edit.textChanged.connect(self._refresh_hotkey_conflict_hint)
+        for switch in (
+            self.offline_switch,
+            self.polish_protect_switch,
+            self.auto_select_switch,
+            self.show_orb_switch,
+            self.auto_save_switch,
+            self.auto_save_words_only_switch,
+            self.auto_start_switch,
+            self.review_auto_rain_switch,
+            self.reduce_motion_switch,
+        ):
+            switch.toggled.connect(self._mark_dirty)
+        for spin in (self.interval_spin, self.batch_spin):
+            spin.valueChanged.connect(self._mark_dirty)
+
+    def _clear_hotkey_edit(self, edit: HotkeyEdit) -> None:
+        edit.set_sequence("")
+        self._refresh_hotkey_conflict_hint()
+        self._mark_dirty()
+
+    def _hotkey_preset_selected(self, index: int) -> None:
+        key = str(self.hotkey_preset_combo.itemData(index) or "")
+        if not key:
+            return
+        preset = next((p for p in HOTKEY_PRESETS if p[0] == key), None)
+        if preset is None:
+            return
+        _, _label, tr_hk, pol_hk, ocr_hk = preset
+        self.hotkey_edit.set_sequence(tr_hk)
+        self.polish_hotkey_edit.set_sequence(pol_hk)
+        self.ocr_hotkey_edit.set_sequence(ocr_hk)
+        self._refresh_hotkey_conflict_hint()
+        self._mark_dirty()
+        self.hotkey_preset_combo.setCurrentIndex(0)
+
+    def _open_excluded_app_menu(self) -> None:
+        menu = QMenu(self)
+        actions: dict[Any, str] = {}
+        current = set(parse_excluded_apps(self.excluded_apps_edit.text()))
+        for label, exe in COMMON_EXCLUDED_APPS:
+            act = menu.addAction(
+                icon("check", theme.MOSS, 14) if exe.lower() in current else icon("plus", theme.MUTED, 14),
+                f"{label}（{exe}）",
+            )
+            actions[act] = exe
+        chosen = menu.exec(
+            self.add_excluded_button.mapToGlobal(self.add_excluded_button.rect().bottomLeft())
+        )
+        if chosen not in actions:
+            return
+        items = parse_excluded_apps(self.excluded_apps_edit.text())
+        target = actions[chosen].lower()
+        if target not in items:
+            items.append(target)
+        else:
+            items = [i for i in items if i != target]
+        self.excluded_apps_edit.setText(", ".join(items))
+
+    def _refresh_hotkey_conflict_hint(self, *_args: Any) -> None:
+        if not hasattr(self, "hotkey_conflict_hint"):
+            return
+        active = [
+            (label, edit.sequence())
+            for label, edit in (
+                ("翻译", self.hotkey_edit),
+                ("润色", self.polish_hotkey_edit),
+                ("OCR", self.ocr_hotkey_edit),
+            )
+            if edit.sequence()
+        ]
+        if not active:
+            self.hotkey_conflict_hint.setObjectName("Faint")
+            self.hotkey_conflict_hint.setText("所有全局快捷键已停用，仍可通过悬浮球或托盘触发。")
+        else:
+            risky = [
+                f"{label}（{format_hotkey(seq)}）"
+                for label, seq in active
+                if is_conflict_prone_hotkey(seq)
+            ]
+            if risky:
+                self.hotkey_conflict_hint.setObjectName("PopupStatusError")
+                self.hotkey_conflict_hint.setText(
+                    f"注意：{'、'.join(risky)} 为单修饰键，在 IDE / CAD / Word 等软件中容易冲突。"
+                    "建议使用上方防冲突方案，或在下方添加排除软件。"
+                )
+            else:
+                self.hotkey_conflict_hint.setObjectName("Faint")
+                self.hotkey_conflict_hint.setText("当前快捷键冲突风险低。")
+        self.hotkey_conflict_hint.style().unpolish(self.hotkey_conflict_hint)
+        self.hotkey_conflict_hint.style().polish(self.hotkey_conflict_hint)
+
+    def _mark_dirty(self, *_args: Any) -> None:
+        if self._loading:
+            return
+        self._save_timer.stop()
+        self.save_status.setProperty("dirty", "true")
+        self.save_status.style().unpolish(self.save_status)
+        self.save_status.style().polish(self.save_status)
+        self.save_status.setText("有未保存的更改")
+        self.save_status.setVisible(True)
 
     @staticmethod
     def _fit_stack_height(
@@ -1049,6 +1325,21 @@ class SettingsPage(QWidget):
             animate=not self._loading,
         )
 
+    def _cloud_ready_from_ui(self) -> bool:
+        url = self.base_edit.text().strip()
+        model = self.model_edit.text().strip()
+        key = self.openai_key_edit.text().strip()
+        return bool(url and model and (key or is_local_endpoint(url)))
+
+    def _effective_polish_route(self, provider: str, polish_src: str) -> str:
+        if polish_src in {"local", "cloud"}:
+            return polish_src
+        if provider == "openai":
+            return "cloud"
+        if provider == "local":
+            return "local"
+        return "cloud" if self._cloud_ready_from_ui() else "local"
+
     def _provider_changed(self) -> None:
         value = self.provider_combo.currentData()
         index = {"mymemory": 0, "local": 1, "openai": 2, "deepl": 3}.get(value, 0)
@@ -1058,20 +1349,24 @@ class SettingsPage(QWidget):
             minimum=42,
             animate=not self._loading,
         )
+        # Legacy implicit local/cloud values follow the translation source; never
+        # silently override a source the user explicitly pinned in the dropdown.
+        if not self._loading and value == "openai" and not self._polish_pin_explicit:
+            self._set_combo_data("auto", self.polish_provider_combo)
         if value == "local":
             self._switch_llm_tab(0)
         elif value == "openai":
             self._switch_llm_tab(1)
+        elif not self._loading:
+            self._polish_provider_changed()
 
     def _polish_provider_changed(self) -> None:
-        polish_src = self.polish_provider_combo.currentData()
-        if polish_src == "cloud":
-            self._switch_llm_tab(1)
-        elif polish_src == "local":
-            self._switch_llm_tab(0)
-        else:
-            provider = self.provider_combo.currentData()
-            self._switch_llm_tab(1 if provider == "openai" else 0)
+        provider = self.provider_combo.currentData() or "mymemory"
+        polish_src = self.polish_provider_combo.currentData() or "auto"
+        if not self._loading:
+            self._polish_pin_explicit = polish_src in {"local", "cloud"}
+        route = self._effective_polish_route(provider, polish_src)
+        self._switch_llm_tab(1 if route == "cloud" else 0)
 
     def _cloud_preset_selected(self) -> None:
         preset_key = self.cloud_preset_combo.currentData()
@@ -1252,7 +1547,15 @@ class SettingsPage(QWidget):
             self.model_edit.setText(settings.get("openai_model", "deepseek-chat"))
             self.openai_key_edit.setText(settings.get("openai_api_key", ""))
             self.deepl_key_edit.setText(settings.get("deepl_api_key", ""))
-            self._set_combo_data(settings.get("polish_provider", "auto"), self.polish_provider_combo)
+            stored_polish = (settings.get("polish_provider", "auto") or "auto").strip().lower()
+            if stored_polish not in {"auto", "local", "cloud"}:
+                stored_polish = "auto"
+            if stored_polish in {"local", "cloud"} and not polish_provider_is_explicit(
+                self.db, stored_polish
+            ):
+                stored_polish = "auto"
+            self._polish_pin_explicit = stored_polish in {"local", "cloud"}
+            self._set_combo_data(stored_polish, self.polish_provider_combo)
             self._set_combo_data(settings.get("polish_style", "fluent"), self.polish_style_combo)
             self.polish_protect_switch.setChecked(self.db.get_bool("polish_protect_markup", True))
             custom_prompt = settings.get("polish_custom_prompt", "")
@@ -1265,9 +1568,14 @@ class SettingsPage(QWidget):
             self._set_combo_data(matched_preset, self.polish_preset_combo)
             self._provider_changed()
             self._polish_provider_changed()
-            self.hotkey_edit.set_sequence(settings.get("hotkey", "Alt+Q"))
-            self.polish_hotkey_edit.set_sequence(settings.get("polish_hotkey", "Alt+E"))
-            self.ocr_hotkey_edit.set_sequence(settings.get("ocr_hotkey", "Alt+O"))
+            raw_tr_hk = settings.get("hotkey", "Alt+Q")
+            raw_pol_hk = settings.get("polish_hotkey", "Alt+E")
+            raw_ocr_hk = settings.get("ocr_hotkey", "Alt+O")
+            self.hotkey_edit.set_sequence("" if raw_tr_hk is None else str(raw_tr_hk))
+            self.polish_hotkey_edit.set_sequence("" if raw_pol_hk is None else str(raw_pol_hk))
+            self.ocr_hotkey_edit.set_sequence("" if raw_ocr_hk is None else str(raw_ocr_hk))
+            self.excluded_apps_edit.setText(settings.get("hotkey_excluded_apps", ""))
+            self._refresh_hotkey_conflict_hint()
             self.offline_switch.setChecked(self.db.get_bool("offline_dict", True))
             self.offline_path_edit.setText(settings.get("offline_dict_path", ""))
             self._refresh_dict_status()
@@ -1286,6 +1594,12 @@ class SettingsPage(QWidget):
             self.review_auto_rain_switch.setChecked(self.db.get_bool("review_auto_rain", True))
         finally:
             self._loading = False
+        self._save_timer.stop()
+        self.save_status.setProperty("dirty", "false")
+        self.save_status.style().unpolish(self.save_status)
+        self.save_status.style().polish(self.save_status)
+        self.save_status.setVisible(False)
+        self._sync_section_from_scroll(self._scroll.verticalScrollBar().value())
 
     def _collect(self) -> dict[str, Any]:
         return {
@@ -1295,9 +1609,10 @@ class SettingsPage(QWidget):
             "polish_style": self.polish_style_combo.currentData() or "fluent",
             "polish_protect_markup": self.polish_protect_switch.isChecked(),
             "polish_custom_prompt": self.polish_custom_edit.text().strip(),
-            "hotkey": self.hotkey_edit.sequence() or "Alt+Q",
-            "polish_hotkey": self.polish_hotkey_edit.sequence() or "Alt+E",
-            "ocr_hotkey": self.ocr_hotkey_edit.sequence() or "Alt+O",
+            "hotkey": self.hotkey_edit.sequence(),
+            "polish_hotkey": self.polish_hotkey_edit.sequence(),
+            "ocr_hotkey": self.ocr_hotkey_edit.sequence(),
+            "hotkey_excluded_apps": ", ".join(parse_excluded_apps(self.excluded_apps_edit.text())),
             "offline_dict": self.offline_switch.isChecked(),
             "offline_dict_path": self.offline_path_edit.text().strip(),
             "auto_select": self.auto_select_switch.isChecked(),
@@ -1326,8 +1641,9 @@ class SettingsPage(QWidget):
         values = self._collect()
         provider = values["provider"]
         polish_src = values["polish_provider"]
-        need_local = provider == "local" or polish_src == "local"
-        need_cloud = provider == "openai" or polish_src == "cloud"
+        effective_polish = self._effective_polish_route(provider, polish_src)
+        need_local = provider == "local" or effective_polish == "local"
+        need_cloud = provider == "openai" or effective_polish == "cloud"
         if need_local:
             if not values["local_base_url"].startswith(("http://", "https://")):
                 InfoDialog.show_message(self, "接口地址不正确", "本地接口地址需要以 http:// 或 https:// 开头。")
@@ -1350,15 +1666,17 @@ class SettingsPage(QWidget):
             ("polish_hotkey", "润色快捷键"),
             ("ocr_hotkey", "OCR 快捷键"),
         ):
-            if not is_valid_hotkey(values[key]):
+            if values[key] and not is_valid_hotkey(values[key]):
                 InfoDialog.show_message(
                     self,
                     f"{label}不可用",
-                    "请使用修饰键+按键（或 F1-F24），或鼠标中键 / 侧键 / 修饰键+鼠标键。",
+                    "请使用修饰键+按键（或 F1-F24），或鼠标中键 / 侧键 / 修饰键+鼠标键；不需要可留空停用。",
                 )
                 return False
         seen_hotkeys: set[str] = set()
         for key in ("hotkey", "polish_hotkey", "ocr_hotkey"):
+            if not values[key]:
+                continue
             norm = normalize_hotkey(values[key]).lower()
             if norm in seen_hotkeys:
                 InfoDialog.show_message(self, "快捷键重复", "翻译、润色和截图 OCR 需要不同的快捷键。")
@@ -1368,6 +1686,9 @@ class SettingsPage(QWidget):
             self.db.set_setting(key, value)
         self.saved.emit(values)
         if show_message:
+            self.save_status.setProperty("dirty", "false")
+            self.save_status.style().unpolish(self.save_status)
+            self.save_status.style().polish(self.save_status)
             self.save_status.setText("✓ 设置已保存")
             self.save_status.setVisible(True)
             if self.isVisible():
@@ -1377,12 +1698,53 @@ class SettingsPage(QWidget):
 
     # ------------------------------------------------------------------ actions
     def _test(self, mode: str = "translate") -> None:
-        if not self.save(show_message=False):
-            return
+        # Test the currently visible interface tab, not the saved provider settings.
+        cloud_active = self.llm_stack.currentIndex() == 1
+        if cloud_active:
+            base_url = self.base_edit.text().strip()
+            api_key = self.openai_key_edit.text().strip()
+            model = self.model_edit.text().strip()
+            api_format = str(self.openai_format_combo.currentData() or "openai").strip().lower()
+            if api_format not in CLOUD_API_FORMATS:
+                api_format = "openai"
+            is_local = is_local_endpoint(base_url)
+            target_label = "云端 API"
+            if not base_url.startswith(("http://", "https://")):
+                self._set_test_status("连接失败：请先填写以 http:// 或 https:// 开头的云端接口地址", error=True)
+                return
+            if not is_local and not api_key:
+                self._set_test_status("连接失败：请先填写云端 API Key", error=True)
+                return
+            if not model:
+                self._set_test_status("连接失败：请先填写云端模型名称", error=True)
+                return
+        else:
+            base_url = self.local_base_edit.text().strip()
+            api_key = self.local_key_edit.text().strip()
+            model = self.local_model_edit.text().strip()
+            api_format = "openai"
+            is_local = True
+            target_label = "本地模型"
+            if not base_url:
+                base_url = "http://127.0.0.1:8081/v1"
+            if not base_url.startswith(("http://", "https://")):
+                self._set_test_status("连接失败：请先填写以 http:// 或 https:// 开头的本地接口地址", error=True)
+                return
         self.test_button.setEnabled(False)
         self.test_polish_button.setEnabled(False)
-        self._set_test_status("正在测试润色接口…" if mode == "polish" else "正在测试翻译连接…")
-        self._test_thread = _TestThread(Translator(self.db), mode=mode, parent=self)
+        action = "润色" if mode == "polish" else "翻译"
+        self._set_test_status(f"正在测试{target_label}{action}连接…")
+        self._test_thread = _TestThread(
+            Translator(self.db),
+            mode=mode,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            api_format=api_format,
+            is_local=is_local,
+            target_label=target_label,
+            parent=self,
+        )
         self._test_thread.finished_result.connect(self._test_finished)
         self._test_thread.start()
 
@@ -1390,9 +1752,9 @@ class SettingsPage(QWidget):
         self.test_button.setEnabled(True)
         self.test_polish_button.setEnabled(True)
         if ok:
-            self._set_test_status(f"连接成功：{message[:80]}", error=False)
+            self._set_test_status(f"连接成功：{message[:120]}", error=False)
         else:
-            self._set_test_status(f"连接失败：{message[:100]}", error=True)
+            self._set_test_status(f"连接失败：{message[:220]}", error=True)
         self._test_thread = None
 
     def _open_folder(self) -> None:

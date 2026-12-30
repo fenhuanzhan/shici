@@ -1,0 +1,67 @@
+{
+  "scale": 1.0,
+  "dpr": 1.0,
+  "screen_count": 2,
+  "sizes": {
+    "word_loading": [
+      564,
+      303
+    ],
+    "word_youdao": [
+      564,
+      328
+    ],
+    "word_offline": [
+      564,
+      313
+    ],
+    "word_multi_pos": [
+      564,
+      313
+    ],
+    "phrase": [
+      564,
+      311
+    ],
+    "long_paragraph": [
+      564,
+      447
+    ],
+    "ocr": [
+      564,
+      447
+    ],
+    "error_offline": [
+      564,
+      359
+    ],
+    "error_local": [
+      564,
+      339
+    ],
+    "saved": [
+      564,
+      343
+    ],
+    "polish": [
+      564,
+      376
+    ]
+  },
+  "latency": {
+    "word_youdao": {
+      "loading_median_ms": 4.7,
+      "result_median_ms": 6.57,
+      "final_width": 564,
+      "final_height": 313
+    },
+    "long_paragraph": {
+      "loading_median_ms": 6.97,
+      "result_median_ms": 10.66,
+      "final_width": 564,
+      "final_height": 465
+    }
+  },
+  "edge_ok": true,
+  "edge_failures": []
+}

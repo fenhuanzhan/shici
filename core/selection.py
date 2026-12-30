@@ -19,7 +19,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QByteArray, QEventLoop, QMimeData, QThread, Signal
+from PySide6.QtCore import QByteArray, QEventLoop, QMimeData, QThread, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtWidgets import QApplication
 
@@ -272,6 +272,51 @@ def is_own_window(hwnd: int) -> bool:
     return info.pid == os.getpid()
 
 
+_GA_ROOT = 2
+_GA_ROOTOWNER = 3
+
+
+def _window_root(hwnd: int, flag: int) -> int:
+    if not hwnd:
+        return 0
+    try:
+        return int(user32.GetAncestor(int(hwnd), flag) or 0)
+    except Exception:
+        return 0
+
+
+def _is_foreground_for(target_hwnd: int) -> bool:
+    """Return True when *target_hwnd* (or its top-level window) is foreground.
+
+    ``GetForegroundWindow`` returns a top-level HWND, while the captured target
+    may be a child control, or a popup/owned window of the main window.  Treat
+    the whole parent/owner family as equivalent so normal capture is not
+    misjudged as a focus failure.
+    """
+    if not target_hwnd:
+        return False
+    try:
+        foreground = int(user32.GetForegroundWindow() or 0)
+    except Exception:
+        return False
+    if not foreground:
+        return False
+    if foreground == target_hwnd:
+        return True
+    foreground_root = _window_root(foreground, _GA_ROOT)
+    target_root = _window_root(target_hwnd, _GA_ROOT)
+    if foreground_root and target_root and foreground_root == target_root:
+        return True
+    foreground_owner = _window_root(foreground, _GA_ROOTOWNER)
+    target_owner = _window_root(target_hwnd, _GA_ROOTOWNER)
+    if foreground_owner and target_owner and foreground_owner == target_owner:
+        return True
+    try:
+        return bool(user32.IsChild(foreground, target_hwnd) or user32.IsChild(target_hwnd, foreground))
+    except Exception:
+        return False
+
+
 def force_foreground(hwnd: int) -> bool:
     """Best-effort focus restoration without creating an input queue deadlock."""
     if not hwnd:
@@ -398,6 +443,9 @@ class _ClipboardSnapshot:
     def restore(self, clipboard) -> None:
         try:
             if not self.formats and self.image is None:
+                # The clipboard was empty before Ctrl+C grabbed the selection;
+                # clear it instead of leaving the selected text behind.
+                clipboard.clear()
                 return
             mime = QMimeData()
             for fmt, raw in self.formats:
@@ -479,6 +527,25 @@ def _word_app_for_hwnd(hwnd: int):
     return None
 
 
+def _trim_word_context_edge(text: str, *, leading: bool) -> str:
+    """Drop a half word cut by fixed-size context ranges, not whole lines."""
+    if not text or not any(ch.isspace() for ch in text):
+        return text
+    if leading:
+        if text[0].isspace():
+            return text
+        pos = 0
+        while pos < len(text) and not text[pos].isspace():
+            pos += 1
+        return text[pos:]
+    if text[-1].isspace():
+        return text
+    pos = len(text) - 1
+    while pos >= 0 and not text[pos].isspace():
+        pos -= 1
+    return text[: pos + 1]
+
+
 def _word_selection(hwnd: int) -> tuple[str, str, str] | None:
     """Read a live Word selection through the NATIVEOM object model."""
     if window_class(hwnd) != "OpusApp":
@@ -494,14 +561,20 @@ def _word_selection(hwnd: int) -> tuple[str, str, str] | None:
             doc = app.ActiveDocument
             start = int(selection.Start)
             end = int(selection.End)
-            before_start = max(int(doc.Content.Start), start - 500)
-            after_end = min(int(doc.Content.End), end + 500)
+            content_start = int(doc.Content.Start)
+            content_end = int(doc.Content.End)
+            before_start = max(content_start, start - 500)
+            after_end = min(content_end, end + 500)
             before = str(doc.Range(before_start, start).Text or "").replace("\r", "\n")
             after = str(doc.Range(end, after_end).Text or "").replace("\r", "\n")
             if "\n" in before:
                 before = before[before.rfind("\n") + 1 :]
+            elif before_start > content_start:
+                before = _trim_word_context_edge(before, leading=True)
             if "\n" in after:
                 after = after[: after.find("\n")]
+            elif after_end < content_end:
+                after = _trim_word_context_edge(after, leading=False)
             context = (before + text + after).strip()
         except Exception:
             context = ""
@@ -616,7 +689,7 @@ def capture_selection(preferred_hwnd: int | None = None) -> CapturedSelection:
         return CapturedSelection()
 
     target_hwnd = int(preferred_hwnd or user32.GetForegroundWindow())
-    if preferred_hwnd and target_hwnd != user32.GetForegroundWindow():
+    if preferred_hwnd and not _is_foreground_for(target_hwnd):
         force_foreground(target_hwnd)
 
     info = get_window_info(target_hwnd)
@@ -642,6 +715,11 @@ def capture_selection(preferred_hwnd: int | None = None) -> CapturedSelection:
                 edit_reason=edit_reason,
             )
 
+    # Never send Ctrl+C unless the target window really owns the foreground;
+    # otherwise the copy could grab unrelated text from whatever is in front.
+    if not _is_foreground_for(target_hwnd):
+        return CapturedSelection(hwnd=target_hwnd)
+
     clipboard = app.clipboard()
     snapshot = _ClipboardSnapshot.take(clipboard.mimeData())
     try:
@@ -663,6 +741,101 @@ def capture_selection(preferred_hwnd: int | None = None) -> CapturedSelection:
         editable=editable,
         edit_reason=edit_reason,
     )
+
+
+# Non-Word editors may read the clipboard lazily while handling Ctrl+V.  Keep
+# the pasted text available long enough for slow applications, then restore the
+# user's previous clipboard only if nothing else has written to it meanwhile.
+_CLIPBOARD_RESTORE_DELAY_MS = 800
+_pending_clipboard_restores: dict[
+    QTimer, tuple[object, "_ClipboardSnapshot", str, int | None]
+] = {}
+
+
+def _clipboard_sequence_number() -> int | None:
+    """Return the Win32 clipboard sequence number when the platform exposes it."""
+    getter = getattr(user32, "GetClipboardSequenceNumber", None)
+    if getter is None:
+        return None
+    try:
+        return int(getter())
+    except Exception:
+        return None
+
+
+def _schedule_clipboard_restore(
+    clipboard,
+    snapshot: "_ClipboardSnapshot",
+    expected_text: str,
+    expected_sequence: int | None,
+    delay_ms: int = _CLIPBOARD_RESTORE_DELAY_MS,
+) -> QTimer | None:
+    """Restore *snapshot* asynchronously unless the clipboard changed since paste."""
+
+    def restore_if_unchanged() -> None:
+        try:
+            if expected_sequence is not None:
+                current_sequence = _clipboard_sequence_number()
+                if current_sequence is not None and current_sequence != expected_sequence:
+                    return
+            if clipboard.text() != expected_text:
+                return
+            snapshot.restore(clipboard)
+        except RuntimeError:
+            return
+
+    app = QApplication.instance()
+    if app is None or QThread.currentThread() != app.thread():
+        # No usable GUI event loop in this thread: fall back to a blocking wait
+        # long enough for the paste to complete.
+        time.sleep(max(0, delay_ms) / 1000.0)
+        restore_if_unchanged()
+        return None
+
+    timer = QTimer()
+    timer.setSingleShot(True)
+
+    def on_timeout() -> None:
+        _pending_clipboard_restores.pop(timer, None)
+        restore_if_unchanged()
+
+    timer.timeout.connect(on_timeout)
+    _pending_clipboard_restores[timer] = (
+        clipboard,
+        snapshot,
+        expected_text,
+        expected_sequence,
+    )
+    timer.start(max(0, delay_ms))
+    return timer
+
+
+def _clipboard_snapshot_for_replace(clipboard) -> "_ClipboardSnapshot":
+    """Take the user's clipboard snapshot, reusing one from a pending restore.
+
+    If the user triggers another replacement while the previous temporary text
+    is still waiting to be restored, the original pre-replacement clipboard is
+    the right snapshot to restore later instead of the first temporary text.
+    """
+    current_text = clipboard.text()
+    current_sequence = _clipboard_sequence_number()
+    for timer, (pending_clipboard, pending_snapshot, expected_text, expected_sequence) in list(
+        _pending_clipboard_restores.items()
+    ):
+        if pending_clipboard is not clipboard:
+            continue
+        if expected_text != current_text:
+            continue
+        if (
+            expected_sequence is not None
+            and current_sequence is not None
+            and expected_sequence != current_sequence
+        ):
+            continue
+        timer.stop()
+        _pending_clipboard_restores.pop(timer, None)
+        return pending_snapshot
+    return _ClipboardSnapshot.take(clipboard.mimeData())
 
 
 def replace_selection(captured: CapturedSelection, new_text: str) -> tuple[bool, str]:
@@ -692,14 +865,19 @@ def replace_selection(captured: CapturedSelection, new_text: str) -> tuple[bool,
     if app is None:
         return False, "应用上下文不可用"
     clipboard = app.clipboard()
-    snapshot = _ClipboardSnapshot.take(clipboard.mimeData())
+    snapshot = _clipboard_snapshot_for_replace(clipboard)
+    restore_scheduled = False
     try:
         clipboard.setText(new_text)
+        written_text = clipboard.text()
+        written_sequence = _clipboard_sequence_number()
         QApplication.processEvents(QEventLoop.AllEvents, 20)
         _send_ctrl_v()
-        time.sleep(0.12)
+        _schedule_clipboard_restore(clipboard, snapshot, written_text, written_sequence)
+        restore_scheduled = True
     finally:
-        snapshot.restore(clipboard)
+        if not restore_scheduled:
+            snapshot.restore(clipboard)
     return True, ""
 
 

@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-30",
+  "scope": "project-local",
+  "skills": [
+    {
+      "name": "interface-design",
+      "repository": "https://github.com/Dammyjay93/interface-design",
+      "commit": "2f9be3206855bcb2d1d0af262c8bae25cba6658d",
+      "source_path": ".claude/skills/interface-design",
+      "installed_path": ".agents/skills/interface-design",
+      "license": "MIT",
+      "installed_at": "2026-12-30",
+      "purpose": "Design intent, semantic tokens, hierarchy, restraint, surface layering"
+    },
+    {
+      "name": "impeccable",
+      "version": "4.13.22",
+      "repository": "https://github.com/pbakaus/impeccable",
+      "commit": "98b3a9d307d5e2477bac5fba66b557c8728bf3ad",
+      "source_path": ".agents/skills/impeccable",
+      "installed_path": ".agents/skills/impeccable",
+      "license": "Apache-2.0",
+      "installed_at": "2026-12-30",
+      "purpose": "UX critique, visual audit, contrast, truncation, error & edge-case checks"
+    },
+    {
+      "name": "emil-design-eng",
+      "repository": "https://github.com/emilkowalski/skills",
+      "commit": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+      "source_path": "skills/emil-design-eng",
+      "installed_path": ".agents/skills/emil-design-eng",
+      "license": "MIT",
+      "installed_at": "2026-12-30",
+      "purpose": "Motion gating, durations, easing curves, interruption, reduced motion"
+    }
+  ],
+  "references": [
+    {
+      "name": "raycast-DESIGN.md",
+      "repository": "https://github.com/VoltAgent/awesome-design-md",
+      "commit": "990a5dcc995de6690a4af28ad65c2cad0b2eb475",
+      "source_path": "design-md/raycast/DESIGN.md",
+      "installed_path": ".agents/references/raycast-DESIGN.md",
+      "license": "MIT",
+      "installed_at": "2026-12-30",
+      "mode": "reference-only",
+      "purpose": "Keyboard-first flow, tight hierarchy, hairline elevation"
+    },
+    {
+      "name": "vercel-web-interface-guidelines",
+      "repository": "https://github.com/vercel-labs/web-interface-guidelines",
+      "commit": "434b7f91364665f2f733b310ec54809bf8f37937",
+      "installed_path": null,
+      "license": "MIT",
+      "installed_at": "2026-12-30",
+      "mode": "reference-only",
+      "purpose": "Universal interaction principles distilled into DESIGN.md (no web stack)"
+    },
+    {
+      "name": "apple-hig",
+      "url": "https://developer.apple.com/design/human-interface-guidelines",
+      "installed_path": null,
+      "license": "Apple Documentation",
+      "installed_at": "2026-12-30",
+      "mode": "reference-only",
+      "purpose": "Clarity, deference, depth, accessibility principles distilled into DESIGN.md"
+    }
+  ]
+}

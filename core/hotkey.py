@@ -11,6 +11,8 @@ only while at least one mouse shortcut is actively registered.
 from __future__ import annotations
 
 import ctypes
+from pathlib import Path
+import re
 import threading
 import time
 from ctypes import wintypes
@@ -123,6 +125,77 @@ _MOUSE_LABELS = {
 }
 
 _MOUSE_REQUIRE_MODIFIER = {"MouseLeft", "MouseRight"}
+
+HOTKEY_PRESETS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("safe", "防冲突推荐（三修饰键）", "Ctrl+Alt+Shift+Q", "Ctrl+Alt+Shift+E", "Ctrl+Alt+Shift+O"),
+    ("mouse", "鼠标免冲突（不占键盘）", "Alt+MouseRight", "MouseX1", "MouseX2"),
+    ("double", "双修饰键（轻便）", "Alt+Shift+Q", "Alt+Shift+E", "Alt+Shift+O"),
+    ("classic", "默认方案（Alt 单键）", "Alt+Q", "Alt+E", "Alt+O"),
+)
+
+COMMON_EXCLUDED_APPS: tuple[tuple[str, str], ...] = (
+    ("VS Code", "code.exe"),
+    ("PyCharm", "pycharm64.exe"),
+    ("IntelliJ IDEA", "idea64.exe"),
+    ("Photoshop", "photoshop.exe"),
+    ("AutoCAD", "acad.exe"),
+    ("Blender", "blender.exe"),
+    ("Word", "winword.exe"),
+    ("Excel", "excel.exe"),
+    ("Obsidian", "obsidian.exe"),
+)
+
+
+def parse_excluded_apps(raw: str) -> list[str]:
+    """Parse comma/semicolon/newline-separated executable names, deduplicated in order."""
+    tokens = re.split(r"[,，;；\r\n]+", raw or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        cleaned = token.strip().strip('"').strip("'").lower()
+        if not cleaned:
+            continue
+        name = Path(cleaned).name
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
+
+def is_process_excluded(process_path_or_name: str, excluded: list[str] | set[str]) -> bool:
+    """Return True when the given process matches any entry in *excluded* (with or without .exe)."""
+    if not process_path_or_name or not excluded:
+        return False
+    proc = Path(process_path_or_name.strip().lower()).name
+    if not proc:
+        return False
+    proc_stem = proc[:-4] if proc.endswith(".exe") else proc
+    for item in excluded:
+        entry = Path((item or "").strip().lower()).name
+        if not entry:
+            continue
+        entry_stem = entry[:-4] if entry.endswith(".exe") else entry
+        if proc == entry or proc_stem == entry_stem:
+            return True
+    return False
+
+
+def is_conflict_prone_hotkey(sequence: str) -> bool:
+    """Return True for single-modifier + alphanumeric keyboard hotkeys that often collide in editors."""
+    canonical = normalize_hotkey(sequence)
+    if not canonical:
+        return False
+    if parse_mouse_hotkey(canonical) is not None:
+        return False
+    parsed = parse_hotkey(canonical)
+    if parsed is None:
+        return False
+    modifiers, vk = parsed
+    if modifiers == 0 or (modifiers & (modifiers - 1)) != 0:
+        return False
+    if 0x70 <= vk <= 0x87:
+        return False
+    return (0x30 <= vk <= 0x39) or (0x41 <= vk <= 0x5A)
 
 
 def _split_modifiers(sequence: str) -> tuple[int, list[str]]:
@@ -281,6 +354,12 @@ class _MouseHotkeyMonitor(QThread):
         if inst is not None:
             inst.stop_monitor()
 
+    def _rollback_binding_locked(self, hotkey_id: int) -> bool:
+        """Remove a failed binding; return True when no bindings remain."""
+        self._bindings.pop(hotkey_id, None)
+        self._last_fire.pop(hotkey_id, None)
+        return not self._bindings
+
     def register_binding(self, hotkey_id: int, modifiers: int, button: str) -> bool:
         with self._lock:
             for existing_id, existing_combo in self._bindings.items():
@@ -292,7 +371,25 @@ class _MouseHotkeyMonitor(QThread):
             self._stop = False
             self._ready.clear()
             self.start()
-            self._ready.wait(timeout=0.6)
+            ready = self._ready.wait(timeout=0.6)
+            # ``_ready`` is set after SetWindowsHookExW, but the hook can still
+            # be null when installation failed. Verify both readiness and the
+            # actual hook handle before reporting success.
+            installed = bool(ready and self._hook and self.isRunning())
+            if not installed:
+                with self._lock:
+                    no_bindings = self._rollback_binding_locked(hotkey_id)
+                if no_bindings:
+                    self.stop_monitor()
+                else:
+                    # Keep the hook thread from staying half-started; other
+                    # bindings will restart it on their next registration.
+                    self._stop = True
+                return False
+        elif not self._hook or not self.isRunning():
+            with self._lock:
+                self._rollback_binding_locked(hotkey_id)
+            return False
         return True
 
     def unregister_binding(self, hotkey_id: int) -> None:
@@ -423,7 +520,8 @@ class GlobalHotkey(QObject, QAbstractNativeEventFilter):
     def __init__(self, sequence: str = "Alt+Q", parent=None):
         QObject.__init__(self, parent)
         QAbstractNativeEventFilter.__init__(self)
-        self.sequence = normalize_hotkey(sequence) or sequence
+        clean = (sequence or "").strip()
+        self.sequence = normalize_hotkey(clean) if clean else ""
         self.registered = False
         self._mode = "none"  # "none" | "keyboard" | "mouse"
         self._host = _HotkeyWindow()
@@ -434,7 +532,8 @@ class GlobalHotkey(QObject, QAbstractNativeEventFilter):
         app = QApplication.instance()
         if app is not None:
             app.installNativeEventFilter(self)
-        self._register(self.sequence)
+        if self.sequence:
+            self._register(self.sequence)
 
     # ------------------------------------------------------------- message pump
     def nativeEventFilter(self, event_type, message):  # noqa: N802 (Qt API)
@@ -466,7 +565,11 @@ class GlobalHotkey(QObject, QAbstractNativeEventFilter):
     def _register(self, sequence: str) -> bool:
         user32.RegisterHotKey.restype = wintypes.BOOL
         self._unregister()
-        canonical = normalize_hotkey(sequence)
+        clean = (sequence or "").strip()
+        if not clean:
+            self.sequence = ""
+            return True
+        canonical = normalize_hotkey(clean)
         mouse_parsed = parse_mouse_hotkey(canonical)
         if mouse_parsed is not None:
             modifiers, button = mouse_parsed
@@ -524,7 +627,12 @@ class GlobalHotkey(QObject, QAbstractNativeEventFilter):
         self._mode = "none"
 
     def set_sequence(self, sequence: str) -> bool:
-        canonical = normalize_hotkey(sequence)
+        clean = (sequence or "").strip()
+        if not clean:
+            self._unregister()
+            self.sequence = ""
+            return True
+        canonical = normalize_hotkey(clean)
         if canonical == self.sequence and self.registered:
             return True
         previous = self.sequence
@@ -533,7 +641,7 @@ class GlobalHotkey(QObject, QAbstractNativeEventFilter):
             return True
         # Do not leave the user without a shortcut just because the new
         # combination is taken; put the previous one back.
-        if was_registered and previous != canonical:
+        if was_registered and previous and previous != canonical:
             self._register(previous)
         return False
 
@@ -543,6 +651,8 @@ class GlobalHotkey(QObject, QAbstractNativeEventFilter):
 
     def resume(self) -> bool:
         """Try to restore the last known shortcut."""
+        if not self.sequence:
+            return True
         if self.registered:
             return True
         return self._register(self.sequence)

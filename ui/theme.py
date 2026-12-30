@@ -24,6 +24,32 @@ CSS_SANS = '"Microsoft YaHei UI", "Segoe UI"'
 CSS_SERIF = '"STZhongsong", "SimSun", "Microsoft YaHei UI"'
 CSS_EN = '"Georgia", "Microsoft YaHei UI", "Segoe UI"'
 
+SPACE_XS = 4
+SPACE_S = 8
+SPACE_M = 12
+SPACE_L = 16
+SPACE_XL = 24
+SPACE_XXL = 32
+
+RADIUS_S = 8
+RADIUS_M = 10
+RADIUS_L = 12
+
+FONT_CAPTION = 12
+FONT_SECONDARY = 13
+FONT_BODY = 14
+FONT_READING = 15
+FONT_TITLE = 16
+FONT_HEADWORD = 20
+FONT_PAGE_TITLE = 24
+
+MOTION_FAST = 120
+MOTION_BASE = 160
+MOTION_MAX = 200
+
+POPUP_WIDTH_WORD = 440
+POPUP_WIDTH_TEXT = 540
+
 
 def stylesheet() -> str:
     return f"""
@@ -74,20 +100,20 @@ def stylesheet() -> str:
     QLabel#BrandSub {{
         color: #B7C3B8;
         font-family: "Segoe UI", "Microsoft YaHei UI";
-        font-size: 9px;
+        font-size: {FONT_CAPTION}px;
     }}
     QLabel#SidebarFooter {{
         color: #93A094;
-        font-size: 11px;
+        font-size: {FONT_CAPTION}px;
     }}
     QLabel#KeyCap {{
-        background: #385044;
+        background: #2C4338;
         color: {CREAM};
-        border: 1px solid #4B6355;
-        border-radius: 4px;
-        padding: 2px 6px;
+        border: 1px solid #40594C;
+        border-radius: 6px;
+        padding: 4px 8px;
         font-family: "Segoe UI", "Microsoft YaHei UI";
-        font-size: 11px;
+        font-size: {FONT_CAPTION}px;
         font-weight: 600;
     }}
     QFrame#TitleBar {{
@@ -96,21 +122,21 @@ def stylesheet() -> str:
     }}
     QLabel#TitleHint {{
         color: #817F73;
-        font-size: 12px;
+        font-size: {FONT_CAPTION}px;
     }}
     QLabel#NavSection {{
         color: #93A094;
-        font-size: 11px;
+        font-size: {FONT_CAPTION}px;
         font-weight: 700;
     }}
     QPushButton#NavButton {{
         background: transparent;
         color: #C2CDC3;
         border: none;
-        border-radius: 11px;
+        border-radius: {RADIUS_M}px;
         padding: 9px 12px;
         text-align: left;
-        font-size: 14px;
+        font-size: {FONT_BODY}px;
         font-weight: 400;
     }}
     QPushButton#NavButton:hover {{
@@ -123,40 +149,63 @@ def stylesheet() -> str:
         color: {INK};
         font-weight: 700;
     }}
+    QLabel#NavBadge {{
+        background: {MOSS};
+        color: {CREAM};
+        border-radius: {RADIUS_S}px;
+        padding: 1px 7px;
+        font-size: {FONT_CAPTION}px;
+        font-weight: 600;
+    }}
+    QLabel#NavBadge[active="true"] {{
+        background: {INK};
+        color: {CREAM};
+    }}
     QFrame#SidebarHint {{
-        background: #2A4035;
-        border: 1px solid #385044;
-        border-radius: 13px;
+        background: #22352C;
+        border: 1px solid #334A3E;
+        border-radius: {RADIUS_M}px;
     }}
     QLabel#SidebarHintTitle {{
         color: {CREAM};
-        font-size: 12px;
+        font-size: {FONT_CAPTION}px;
         font-weight: 700;
     }}
     QLabel#SidebarHintText {{
         color: #A8B5AB;
-        font-size: 11px;
+        font-size: {FONT_CAPTION}px;
     }}
     QLabel#PageKicker {{
-        color: {ACCENT};
-        font-size: 11px;
+        color: {MOSS};
+        font-size: {FONT_CAPTION}px;
         font-weight: 700;
     }}
     QLabel#PageTitle {{
         color: {INK};
         font-family: {CSS_SERIF};
-        font-size: 30px;
+        font-size: {FONT_PAGE_TITLE}px;
         font-weight: 400;
     }}
     QLabel#PageSubtitle {{
         color: {MUTED};
-        font-size: 13px;
+        font-size: {FONT_SECONDARY}px;
     }}
     QLabel#SectionTitle {{
         color: {INK};
         font-family: {CSS_SERIF};
-        font-size: 19px;
+        font-size: 17px;
         font-weight: 400;
+    }}
+    QLabel#SectionKicker {{
+        color: {MUTED};
+        font-size: {FONT_CAPTION}px;
+        font-weight: 600;
+    }}
+    QLabel#StatInlineValue {{
+        color: {INK};
+        font-family: {CSS_EN};
+        font-size: {FONT_TITLE}px;
+        font-weight: 700;
     }}
     QLabel#Muted {{
         color: {MUTED};
@@ -177,24 +226,24 @@ def stylesheet() -> str:
         font-size: 16px;
     }}
     QLabel#Phonetic {{
-        color: {ACCENT};
+        color: {MUTED};
         font-family: "Segoe UI", "Lucida Sans Unicode", "Microsoft YaHei UI";
-        font-size: 13px;
+        font-size: {FONT_SECONDARY}px;
     }}
     QFrame#Card {{
         background: {SURFACE};
         border: 1px solid {LINE};
-        border-radius: 16px;
+        border-radius: {RADIUS_L}px;
     }}
     QFrame#StatCard {{
         background: {SURFACE};
         border: 1px solid {LINE};
-        border-radius: 15px;
+        border-radius: {RADIUS_L}px;
     }}
     QFrame#AccentCard {{
         background: {MOSS};
         border: 1px solid {MOSS};
-        border-radius: 16px;
+        border-radius: {RADIUS_L}px;
     }}
     QLabel#StatValue {{
         color: {INK};
@@ -226,19 +275,19 @@ def stylesheet() -> str:
         background: {SURFACE_ALT};
         color: {INK_SOFT};
         border: 1px solid {LINE};
-        border-radius: 9px;
+        border-radius: {RADIUS_S}px;
         padding: 2px 8px;
-        font-size: 11px;
-        font-weight: 700;
+        font-size: {FONT_CAPTION}px;
+        font-weight: 600;
     }}
     QLabel#PillAccent {{
         background: {ACCENT_SOFT};
         color: {ACCENT_DARK};
         border: none;
-        border-radius: 9px;
+        border-radius: {RADIUS_S}px;
         padding: 2px 8px;
-        font-size: 11px;
-        font-weight: 700;
+        font-size: {FONT_CAPTION}px;
+        font-weight: 600;
     }}
     QPushButton {{
         font-family: {CSS_SANS};
@@ -302,7 +351,7 @@ def stylesheet() -> str:
         background: {SURFACE_ALT};
         color: {INK_SOFT};
         border: 1px solid transparent;
-        border-radius: 9px;
+        border-radius: {RADIUS_S}px;
         padding: 7px 12px;
     }}
     QPushButton[role="soft"]:hover {{
@@ -312,7 +361,7 @@ def stylesheet() -> str:
         background: transparent;
         color: {DANGER};
         border: 1px solid #E2C6BC;
-        border-radius: 9px;
+        border-radius: {RADIUS_S}px;
         padding: 7px 12px;
     }}
     QPushButton[role="danger"]:hover {{
@@ -353,15 +402,15 @@ def stylesheet() -> str:
         color: rgba(32, 49, 41, 0.52);
     }}
     QPushButton[role="creamGhost"] {{
-        background: rgba(248, 242, 228, 0.14);
+        background: rgba(248, 242, 228, 0.20);
         color: {CREAM};
-        border: 1px solid rgba(248, 242, 228, 0.42);
-        border-radius: 10px;
+        border: 1px solid rgba(248, 242, 228, 0.62);
+        border-radius: {RADIUS_M}px;
         padding: 9px 14px;
         font-weight: 600;
     }}
     QPushButton[role="creamGhost"]:hover {{
-        background: rgba(248, 242, 228, 0.24);
+        background: rgba(248, 242, 228, 0.30);
         border-color: {CREAM};
     }}
     QPushButton[role="creamGhost"]:disabled {{
@@ -410,9 +459,9 @@ def stylesheet() -> str:
         background: transparent;
         color: {MUTED};
         border: 1px solid {LINE};
-        border-radius: 13px;
+        border-radius: {RADIUS_S}px;
         padding: 5px 12px;
-        font-size: 12px;
+        font-size: {FONT_CAPTION}px;
         font-weight: 400;
     }}
     QPushButton#FilterChip:hover {{
@@ -428,7 +477,7 @@ def stylesheet() -> str:
     QFrame#SegmentedBar {{
         background: {SURFACE_ALT};
         border: 1px solid {LINE};
-        border-radius: 11px;
+        border-radius: {RADIUS_M}px;
     }}
     QPushButton#SegmentButton {{
         background: transparent;
@@ -469,15 +518,19 @@ def stylesheet() -> str:
     QLabel#SaveStatusPill {{
         background: {MOSS_SOFT};
         color: {MOSS};
-        border-radius: 10px;
+        border-radius: {RADIUS_S}px;
         padding: 4px 12px;
-        font-size: 12px;
+        font-size: {FONT_CAPTION}px;
         font-weight: 600;
+    }}
+    QLabel#SaveStatusPill[dirty="true"] {{
+        background: {SURFACE_ALT};
+        color: {INK_SOFT};
     }}
     QLineEdit#SearchInput {{
         background: {SURFACE};
         border: 1px solid {LINE};
-        border-radius: 10px;
+        border-radius: {RADIUS_M}px;
         padding: 8px 12px;
         selection-background-color: {ACCENT_SOFT};
         selection-color: {INK};
@@ -488,11 +541,17 @@ def stylesheet() -> str:
     QLineEdit, QComboBox, QSpinBox {{
         background: {SURFACE};
         border: 1px solid {LINE};
-        border-radius: 9px;
+        border-radius: {RADIUS_S}px;
         padding: 7px 10px;
         min-height: 20px;
         selection-background-color: {ACCENT_SOFT};
         selection-color: {INK};
+    }}
+    QComboBox {{
+        padding: 7px 28px 7px 10px;
+    }}
+    QSpinBox {{
+        padding: 7px 26px 7px 10px;
     }}
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
         border-color: #B9AC96;
@@ -595,22 +654,22 @@ def stylesheet() -> str:
     }}
     QLabel#EntryMeta {{
         color: {MUTED};
-        font-size: 11px;
+        font-size: {FONT_CAPTION}px;
     }}
     QFrame#BatchBar {{
         background: {SURFACE_ALT};
         border: none;
-        border-radius: 10px;
+        border-radius: {RADIUS_M}px;
     }}
     QLabel#BatchCount {{
         color: {INK_SOFT};
-        font-size: 12px;
+        font-size: {FONT_CAPTION}px;
         font-weight: 700;
     }}
     QFrame#ReviewBubbleCard {{
         background: {SURFACE};
-        border: 1px solid #D8CEBC;
-        border-radius: 14px;
+        border: 1px solid {LINE};
+        border-radius: {RADIUS_L}px;
     }}
     QFrame#ReviewBubbleCard[hover="true"] {{
         background: {CREAM};
@@ -636,7 +695,7 @@ def stylesheet() -> str:
     }}
     QLabel#ReviewBubbleHint {{
         color: {MUTED};
-        font-size: 11px;
+        font-size: {FONT_CAPTION}px;
     }}
     QFrame#Hairline {{
         background: {LINE};
@@ -646,75 +705,100 @@ def stylesheet() -> str:
     }}
     QFrame#PopupCard {{
         background: {SURFACE};
-        border: 1px solid #CFC3AF;
-        border-radius: 18px;
+        border: 1px solid {LINE};
+        border-radius: {RADIUS_L}px;
     }}
     QLabel#PopupSource {{
         color: {INK};
         font-family: {CSS_EN};
-        font-size: 20px;
-        font-weight: 700;
+        font-size: {FONT_HEADWORD}px;
+        font-weight: 600;
     }}
     QLabel#PopupSource[density="phrase"] {{
         font-family: {CSS_SANS};
-        font-size: 16px;
-        font-weight: 700;
+        font-size: {FONT_TITLE}px;
+        font-weight: 600;
     }}
     QLabel#PopupSource[density="sentence"] {{
-        color: #24332A;
+        color: {INK_SOFT};
         font-family: {CSS_SANS};
-        font-size: 14px;
+        font-size: {FONT_BODY}px;
+        font-weight: 400;
+    }}
+    QLabel#PopupSource[secondary="true"] {{
+        color: {MUTED};
+        font-family: {CSS_SANS};
+        font-size: {FONT_SECONDARY}px;
+        font-weight: 400;
+    }}
+    QLabel#PopupPhonetic {{
+        color: {MUTED};
+        font-family: "Segoe UI", "Lucida Sans Unicode", "Microsoft YaHei UI";
+        font-size: {FONT_SECONDARY}px;
         font-weight: 400;
     }}
     QFrame#PopupResultBox {{
-        background: #FFFDF9;
-        border: 1px solid #DFD4C0;
-        border-radius: 12px;
+        background: transparent;
+        border: none;
+        border-radius: 0px;
     }}
     QFrame#PopupResultBox[loading="true"] {{
-        background: #FCF9F2;
-        border: 1px solid #D9B7AA;
+        background: transparent;
+        border: none;
     }}
     QLabel#PopupTranslation {{
-        color: #101C16;
+        color: {INK};
         font-family: {CSS_SANS};
-        font-size: 17px;
+        font-size: {FONT_TITLE}px;
         font-weight: 400;
     }}
     QLabel#PopupTranslation[density="sentence"] {{
-        color: #101C16;
+        color: {INK};
         font-family: {CSS_SANS};
-        font-size: 15px;
+        font-size: {FONT_READING}px;
         font-weight: 400;
     }}
     QLabel#PopupTranslation[loading="true"] {{
-        color: #5C675F;
+        color: {MUTED};
     }}
     QLabel#PopupContext {{
-        color: #4D584F;
-        font-size: 12px;
+        color: {MUTED};
+        font-size: {FONT_CAPTION}px;
     }}
     QFrame#ContextBox {{
         background: {SURFACE_ALT};
         border: none;
-        border-radius: 9px;
+        border-radius: {RADIUS_S}px;
     }}
     QLabel#PopupStatus {{
-        color: #525C53;
-        font-size: 12px;
+        color: {MUTED};
+        font-size: {FONT_CAPTION}px;
     }}
     QLabel#PopupStatusError {{
         color: {DANGER};
-        font-size: 12px;
+        font-size: {FONT_CAPTION}px;
     }}
     QLabel#PopupKicker {{
-        color: #525C53;
-        font-size: 12px;
+        color: {MUTED};
+        font-size: {FONT_CAPTION}px;
+    }}
+    QPushButton#PopupChip {{
+        background: transparent;
+        color: {MUTED};
+        border: none;
+        border-radius: {RADIUS_S}px;
+        padding: 2px 8px;
+        font-size: {FONT_CAPTION}px;
+        font-weight: 400;
+    }}
+    QPushButton#PopupChip:hover {{
+        background: {SURFACE_ALT};
+        color: {INK};
     }}
     QFrame#ReviewCard {{
         background: {SURFACE};
-        border: 1px solid #D8CEBC;
-        border-radius: 18px;
+        border: 1px solid {LINE};
+        border-radius: {RADIUS_L}px;
     }}
     QLabel#ReviewWord {{
         color: {INK};
@@ -743,25 +827,25 @@ def stylesheet() -> str:
         font-size: 12px;
     }}
     QProgressBar#PageReviewProgress {{
-        background: {SURFACE_ALT};
+        background: #E2D9C8;
         border: none;
         border-radius: 3px;
         max-height: 6px;
         min-height: 6px;
     }}
     QProgressBar#PageReviewProgress::chunk {{
-        background: {ACCENT};
+        background: {MOSS};
         border-radius: 3px;
     }}
     QProgressBar#ReviewProgress {{
-        background: {SURFACE_ALT};
+        background: #E2D9C8;
         border: none;
         border-radius: 2px;
         max-height: 4px;
         min-height: 4px;
     }}
     QProgressBar#ReviewProgress::chunk {{
-        background: {ACCENT};
+        background: {MOSS};
         border-radius: 2px;
     }}
     QPushButton#IconButton:checked {{
@@ -823,32 +907,32 @@ def stylesheet() -> str:
         border: none;
         border-radius: 6px;
         padding: 5px 8px;
-        font-size: 11px;
+        font-size: {FONT_CAPTION}px;
     }}
     QFrame#DialogCard {{
         background: {SURFACE};
         border: 1px solid {LINE};
-        border-radius: 18px;
+        border-radius: {RADIUS_L}px;
     }}
     QLabel#DialogTitle {{
         color: {INK};
         font-family: {CSS_SERIF};
-        font-size: 20px;
+        font-size: 19px;
         font-weight: 400;
     }}
     QLabel#DialogText {{
         color: {INK_SOFT};
-        font-size: 13px;
+        font-size: {FONT_SECONDARY}px;
     }}
     QFrame#DialogIcon {{
-        background: {ACCENT_SOFT};
+        background: {MOSS_SOFT};
         border: none;
-        border-radius: 20px;
+        border-radius: {RADIUS_M}px;
     }}
     QFrame#DialogIconDanger {{
         background: #F2DED6;
         border: none;
-        border-radius: 20px;
+        border-radius: {RADIUS_M}px;
     }}
     QMessageBox {{
         background: {PAPER};

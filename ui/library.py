@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +10,6 @@ from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
-    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -27,13 +27,16 @@ from core.database import Database, human_time
 from ui import theme
 from ui.dialog import ConfirmDialog, InfoDialog
 from ui.icons import icon
+from ui.popup_format import has_pos, parse_word_senses, render_senses_html
 from ui.widgets import (
     Card,
     EmptyState,
     EntryRow,
     FadeStackedWidget,
+    Hairline,
     PageHeader,
     Pill,
+    StyledComboBox,
     apply_text_density,
     icon_button,
     make_button,
@@ -98,12 +101,12 @@ class LibraryPage(QWidget):
         self.filter_group.button(0).setChecked(True)
         self.filter_group.idClicked.connect(lambda _: self.refresh())
 
-        self.sort_combo = QComboBox()
+        self.sort_combo = StyledComboBox()
         self.sort_combo.addItem("最近更新", "recent")
         self.sort_combo.addItem("字母顺序", "alpha")
         self.sort_combo.addItem("遇见次数", "lookups")
         self.sort_combo.currentIndexChanged.connect(lambda _: self.refresh())
-        self.sort_combo.setMinimumWidth(110)
+        self.sort_combo.setMinimumWidth(118)
         toolbar.addWidget(self.sort_combo)
         root.addLayout(toolbar)
 
@@ -150,7 +153,7 @@ class LibraryPage(QWidget):
         body.addWidget(list_card, 5)
 
         detail_card = Card(padding=0, spacing=0)
-        self.detail_stack = FadeStackedWidget(backdrop=theme.SURFACE, radius=15.0)
+        self.detail_stack = FadeStackedWidget(backdrop=theme.SURFACE, radius=float(theme.RADIUS_L))
         empty = EmptyState(
             "search",
             "从左侧选一个词",
@@ -189,7 +192,8 @@ class LibraryPage(QWidget):
         self.detail_content_layout.addWidget(self.translation_label)
 
         self.notes_caption = QLabel("我的笔记")
-        self.notes_caption.setObjectName("PopupKicker")
+        self.notes_caption.setObjectName("SectionKicker")
+        self.detail_content_layout.addSpacing(theme.SPACE_S)
         self.detail_content_layout.addWidget(self.notes_caption)
         self.notes_label = QLabel()
         self.notes_label.setObjectName("Muted")
@@ -198,14 +202,21 @@ class LibraryPage(QWidget):
         self.detail_content_layout.addWidget(self.notes_label)
 
         context_caption = QLabel("原文语境")
-        context_caption.setObjectName("PopupKicker")
+        context_caption.setObjectName("SectionKicker")
+        self.detail_content_layout.addSpacing(theme.SPACE_S)
         self.detail_content_layout.addWidget(context_caption)
+        self.context_frame = QFrame()
+        self.context_frame.setObjectName("ContextBox")
+        ctx_frame_layout = QVBoxLayout(self.context_frame)
+        ctx_frame_layout.setContentsMargins(10, 8, 10, 8)
         self.context_box = QLabel()
         self.context_box.setObjectName("PopupContext")
         self.context_box.setWordWrap(True)
         self.context_box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.detail_content_layout.addWidget(self.context_box)
+        ctx_frame_layout.addWidget(self.context_box)
+        self.detail_content_layout.addWidget(self.context_frame)
 
+        self.detail_content_layout.addSpacing(theme.SPACE_XS)
         self.meta_label = QLabel()
         self.meta_label.setObjectName("Faint")
         self.meta_label.setWordWrap(True)
@@ -243,6 +254,7 @@ class LibraryPage(QWidget):
         self.edit_box.setVisible(False)
         detail_layout.addWidget(self.edit_box)
 
+        detail_layout.addWidget(Hairline())
         actions = QHBoxLayout()
         actions.setSpacing(6)
         self.speak_button = make_button("朗读", "soft", icon_name="speaker")
@@ -255,6 +267,7 @@ class LibraryPage(QWidget):
         self.edit_button = make_button("编辑", "ghost", icon_name="edit")
         self.edit_button.clicked.connect(self._begin_edit)
         actions.addWidget(self.edit_button)
+        actions.addSpacing(theme.SPACE_S)
         self.delete_button = make_button("删除", "danger", icon_name="trash", icon_color=theme.DANGER)
         self.delete_button.clicked.connect(self._delete)
         actions.addWidget(self.delete_button)
@@ -314,7 +327,15 @@ class LibraryPage(QWidget):
             kind = "sentence"
         sort = str(self.sort_combo.currentData() or "recent")
         entries = self.db.list_entries(self.search.text(), kind, limit=500, sort=sort)
-        self.count_label.setText(f"{len(entries)} 个词条")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        due_count = 0
+        for item in entries:
+            due_at = str(item.get("due_at") or "").strip()
+            if due_at and due_at <= now_iso:
+                due_count += 1
+        self.count_label.setText(
+            f"{len(entries)} 个词条 · {due_count} 待温故" if due_count else f"{len(entries)} 个词条"
+        )
         self.sort_hint.setText(
             {"recent": "按最近更新", "alpha": "按字母顺序", "lookups": "按遇见次数"}.get(sort, "按最近更新")
         )
@@ -537,7 +558,17 @@ class LibraryPage(QWidget):
             {"word": "单词", "phrase": "短语", "sentence": "句子"}.get(kind_text, "词")
         )
         tr_text = str(entry.get("translation", ""))
-        self.translation_label.setText(tr_text)
+        senses_html: str | None = None
+        if kind_text in {"word", "phrase"}:
+            senses = parse_word_senses(tr_text)
+            if has_pos(senses):
+                senses_html = render_senses_html(senses, theme.MUTED, theme.INK)
+        if senses_html:
+            self.translation_label.setTextFormat(Qt.TextFormat.RichText)
+            self.translation_label.setText(senses_html)
+        else:
+            self.translation_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.translation_label.setText(tr_text)
         apply_text_density(self.translation_label, tr_text, kind_text)
         notes = str(entry.get("notes") or "").strip()
         self.notes_label.setText(notes or "还没有笔记。点“编辑”写下让你记住它的线索。")
@@ -546,17 +577,27 @@ class LibraryPage(QWidget):
         self.notes_label.style().polish(self.notes_label)
         context = str(entry.get("latest_context") or "").strip()
         self.context_box.setText(context or "这个词没有记录原文语境。")
+        self.context_box.setObjectName("PopupContext" if context else "Faint")
+        self.context_box.style().unpolish(self.context_box)
+        self.context_box.style().polish(self.context_box)
+        self.context_frame.setVisible(True)
         self.context_box.setVisible(True)
-        bits = []
+        line1_bits = []
         if entry.get("latest_source_app"):
-            bits.append(str(entry["latest_source_app"]))
+            line1_bits.append(str(entry["latest_source_app"]))
         if entry.get("created_at"):
-            bits.append(f"收录于 {human_time(str(entry['created_at']))}")
-        bits.append(f"遇见 {entry.get('lookup_count', 1)} 次")
-        bits.append(f"复习 {entry.get('review_count', 0)} 次")
+            line1_bits.append(f"收录于 {human_time(str(entry['created_at']))}")
+        line2_bits = [
+            f"遇见 {entry.get('lookup_count', 1)} 次",
+            f"复习 {entry.get('review_count', 0)} 次",
+        ]
         if entry.get("due_at"):
-            bits.append(f"下次 {human_time(str(entry['due_at']))}")
-        self.meta_label.setText("  ·  ".join(bits))
+            line2_bits.append(f"下次 {human_time(str(entry['due_at']))}")
+        meta_lines = []
+        if line1_bits:
+            meta_lines.append(" · ".join(line1_bits))
+        meta_lines.append(" · ".join(line2_bits))
+        self.meta_label.setText("\n".join(meta_lines))
 
     # ------------------------------------------------------------------ actions
     def _begin_edit(self) -> None:

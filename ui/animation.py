@@ -18,12 +18,14 @@ from PySide6.QtCore import (
 )
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QWidget
 
+from ui import theme
+
 
 class Motion:
-    FAST = 120
-    BASE = 180
-    PAGE = 220
-    SLOW = 260
+    FAST = theme.MOTION_FAST
+    BASE = theme.MOTION_BASE
+    PAGE = 180
+    SLOW = theme.MOTION_MAX
     OUT = QEasingCurve.Type.OutCubic
     EMPHASIZED = QEasingCurve.Type.OutQuint
     EXIT = QEasingCurve.Type.InCubic

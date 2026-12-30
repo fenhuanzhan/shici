@@ -30,6 +30,29 @@ def _notify_existing_instance() -> bool:
     return True
 
 
+def _listen_single_instance(server: QLocalServer) -> int | None:
+    """Listen for the single-instance pipe.
+
+    Returns ``None`` when this process owns the server, otherwise an exit code
+    for a safe shutdown after handing activation to the already-running app.
+    """
+    if server.listen(SERVER_NAME):
+        return None
+    # The other instance may have just started listening after our first probe.
+    if _notify_existing_instance():
+        return 0
+    # Still cannot listen: clean a potentially stale socket from a crash and
+    # retry exactly once.
+    server.close()
+    QLocalServer.removeServer(SERVER_NAME)
+    if server.listen(SERVER_NAME):
+        return None
+    # A live instance may still own the name; wake it and exit without starting
+    # a second controller.
+    _notify_existing_instance()
+    return 0
+
+
 def main() -> int:
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -52,8 +75,10 @@ def main() -> int:
         return 0
 
     server = QLocalServer()
-    QLocalServer.removeServer(SERVER_NAME)
-    server.listen(SERVER_NAME)
+    exit_code = _listen_single_instance(server)
+    if exit_code is not None:
+        server.close()
+        return exit_code
 
     controller = AppController(app, single_server=server)
     app.aboutToQuit.connect(controller.shutdown)
